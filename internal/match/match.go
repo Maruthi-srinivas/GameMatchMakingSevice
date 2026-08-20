@@ -9,12 +9,15 @@ import (
 const StatusMatched = "MATCHED"
 
 type Match struct {
-	ID        uuid.UUID
-	GameMode  string
-	Region    string
-	Status    string
-	CreatedAt time.Time
-	Players   []Player
+	ID           uuid.UUID
+	GameMode     string
+	Region       string
+	Status       string
+	QualityScore int
+	RatingSpread int
+	TeamDelta    int
+	CreatedAt    time.Time
+	Players      []Player
 }
 
 type Player struct {

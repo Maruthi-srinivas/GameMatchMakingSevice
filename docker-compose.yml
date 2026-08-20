@@ -90,6 +90,10 @@ services:
       QUEUE_TTL_SECONDS: ${QUEUE_TTL_SECONDS:-1800}
       CANDIDATE_WINDOW: ${CANDIDATE_WINDOW:-30}
       QUEUES: ${QUEUES:-ranked_5v5:na}
+      MMR_BASE_RANGE: ${MMR_BASE_RANGE:-300}
+      MMR_EXPAND_EVERY_MS: ${MMR_EXPAND_EVERY_MS:-5000}
+      MMR_EXPAND_BY: ${MMR_EXPAND_BY:-50}
+      MMR_MAX_RANGE: ${MMR_MAX_RANGE:-2000}
     depends_on:
       postgres:
         condition: service_healthy

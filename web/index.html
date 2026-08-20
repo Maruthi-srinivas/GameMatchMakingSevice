@@ -10,12 +10,16 @@
   <header class="topbar">
     <div class="brand">
       <h1>Matchmaking Test Console</h1>
-      <p>V1 harness for join / leave / status / match</p>
+      <p>V4 harness: join / leave / WS events / MMR / parties</p>
     </div>
     <div class="topbar-controls">
       <div class="health" id="health">
         <span class="dot"></span>
         <span id="health-label">checking…</span>
+      </div>
+      <div class="health" id="ws-health">
+        <span class="dot"></span>
+        <span id="ws-label">WS 0</span>
       </div>
       <label class="toggle">
         <input type="checkbox" id="poll-toggle" checked>
@@ -54,6 +58,7 @@
             <th>Rating</th>
             <th>Status</th>
             <th>Queue</th>
+            <th>Party</th>
             <th>Match</th>
           </tr>
         </thead>
@@ -62,6 +67,21 @@
     </section>
 
     <aside class="side">
+      <section class="panel">
+        <h2>Party</h2>
+        <p class="hint">Leader queues the whole party. Members stay on the same team. Max size 5.</p>
+        <div class="actions">
+          <button type="button" id="btn-create-party">Create party (selected leader)</button>
+          <button type="button" id="btn-add-members">Add selected members</button>
+          <button type="button" id="btn-queue-party">Queue party (leader join)</button>
+          <button type="button" id="btn-disband-party">Disband</button>
+        </div>
+        <div class="actions">
+          <button type="button" class="accent" id="btn-demo-party">Demo: party of 3 + 7 solos</button>
+        </div>
+        <pre class="json" id="party-result">No party yet.</pre>
+      </section>
+
       <section class="panel">
         <h2>Lookup</h2>
         <p class="hint">Use a seed UUID, a garbage value (400), or an unknown UUID (404).</p>
@@ -86,7 +106,7 @@
 
       <section class="panel">
         <h2>Match board</h2>
-        <p class="hint" id="match-meta">Queue 10 players to form a 5v5.</p>
+        <p class="hint" id="match-meta">Queue 10 players to form a 5v5. Mixed ratings wait until the MMR window expands.</p>
         <div class="teams" id="teams">
           <div class="team">
             <h3>Team 1</h3>

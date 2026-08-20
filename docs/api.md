@@ -1,4 +1,4 @@
-# BEMATCHSERVICE V1 API
+# BEMATCHSERVICE V4 API
 
 Base URL: `http://localhost:8080`  
 Content-Type: `application/json`  
@@ -173,6 +173,9 @@ Match after the worker claims 10 players (two teams of 5).
   "region": "na",
   "status": "MATCHED",
   "created_at": "2026-08-19T14:14:40.604484Z",
+  "quality_score": 460,
+  "rating_spread": 540,
+  "team_delta": 0,
   "teams": [
     {
       "team": 1,
@@ -198,15 +201,72 @@ curl.exe -s http://localhost:8080/matches/<match_id>
 
 ---
 
+## 7. GET /ws/matchmaking?player_id=
+
+WebSocket. Reconnect and call `GET /matchmaking/status` for authoritative state.
+
+Events:
+
+```json
+{ "type": "QUEUE_JOINED", "player_id": "...", "game_mode": "ranked_5v5", "region": "na" }
+```
+
+```json
+{ "type": "QUEUE_UPDATED", "player_ids": ["..."], "game_mode": "ranked_5v5", "region": "na", "queue_size": 4 }
+```
+
+```json
+{ "type": "MATCH_FOUND", "match_id": "...", "player_ids": ["..."], "game_mode": "ranked_5v5", "region": "na", "teams": [] }
+```
+
+`SERVER_READY` is not in V4.
+
+---
+
+## 8. Parties
+
+**POST /parties** body `{ "leader_id": "<uuid>" }`
+
+**GET /parties/{partyId}**
+
+**POST /parties/{partyId}/members** body `{ "player_id": "<uuid>" }` — party must be `OPEN`, max 5.
+
+**DELETE /parties/{partyId}/members/{playerId}?actor_id=** — leader or self. Removing the leader disbands.
+
+**POST /parties/{partyId}/disband** body `{ "leader_id": "<uuid>" }`
+
+Leader `POST /matchmaking/join` queues every member as one unit. They are assigned to the same team. Parties larger than 5 cannot queue. Party members cannot join or leave the queue on their own.
+
+Response:
+
+```json
+{
+  "id": "...",
+  "leader_id": "...",
+  "status": "OPEN",
+  "members": [
+    { "player_id": "...", "username": "player01", "rating": 800, "leader": true }
+  ]
+}
+```
+
+---
+
 ## Summary
 
 | # | Method | Path | Purpose |
 |---|---|---|---|
 | 1 | GET | `/healthz` | Liveness |
-| 2 | POST | `/matchmaking/join` | Enter queue |
-| 3 | POST | `/matchmaking/leave` | Leave queue |
+| 2 | POST | `/matchmaking/join` | Enter queue (leader queues party) |
+| 3 | POST | `/matchmaking/leave` | Leave queue (leader leaves party) |
 | 4 | GET | `/matchmaking/status` | Poll state |
 | 5 | GET | `/players/{playerId}` | Player profile |
-| 6 | GET | `/matches/{matchId}` | Match + teams |
+| 6 | GET | `/matches/{matchId}` | Match + teams + quality |
+| 7 | GET | `/ws/matchmaking` | Queue/match events |
+| 8 | POST | `/parties` | Create party |
+| 9 | GET | `/parties/{partyId}` | Party details |
+| 10 | POST | `/parties/{partyId}/members` | Add member |
+| 11 | DELETE | `/parties/{partyId}/members/{playerId}` | Remove member |
+| 12 | POST | `/parties/{partyId}/disband` | Disband party |
 
-Not in V1: accept, cancel, complete, WebSocket, game-server allocate.
+Not in V4: accept, cancel, complete, game-server allocate, `SERVER_READY`.

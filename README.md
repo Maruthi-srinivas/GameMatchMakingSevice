@@ -1,8 +1,8 @@
-# Game Matchmaking Service (V1)
+# Game Matchmaking Service (V4)
 
 Docker-first 5v5 matchmaking backend. The host only needs **Docker Desktop** (or Docker Engine + Compose). Do not install Go, Redis, or PostgreSQL locally.
 
-V1 provides REST join/leave/status, a worker that matches **10 players into two teams of 5**, Redis queues, and Postgres persistence. There is no WebSocket layer and no game-server simulator yet.
+V4 adds REST join/leave/status, a worker that matches **10 players into two teams of 5**, Redis queues, Postgres persistence, **WebSocket events**, **expanding MMR windows**, and **party matchmaking**. There is no game-server simulator yet.
 
 ## Quick start
 
@@ -33,7 +33,7 @@ If you have `make`: `make up`, `make down`, `make logs-api`, `make test`.
 
 ## Test UI
 
-A vanilla HTML console is served by nginx on port 3000 and proxies the V1 APIs (no CORS, no npm).
+A vanilla HTML console is served by nginx on port 3000 and proxies the APIs and WebSocket (no CORS, no npm).
 
 ```bash
 docker compose up --build
@@ -41,12 +41,12 @@ docker compose up --build
 
 Open [http://localhost:3000](http://localhost:3000). Then:
 
-1. Confirm the header badge shows **API ok**.
-2. Click **Queue first 10**. Auto-poll should move `player01`–`player10` from `QUEUED` to `MATCHED`.
-3. Inspect the match board (two teams of 5) and the request log.
-4. Click `player11` (row click selects only that player), then **Join selected** — that player stays `QUEUED`.
-5. Click **Leave selected** — `player11` returns to `IDLE`.
-6. Join a `MATCHED` player again to see **409**. Use Lookup with `00000000-0000-4000-8000-000000000099` or **Unknown UUID (404)** for **404**. Clear Mode/Region and join for **400**. Change Mode while a player is queued and join again for **409**.
+1. Confirm **API ok** and **WS 20/20**.
+2. Click **Queue first 10**. Watch `QUEUE_JOINED` / `MATCH_FOUND` in the log. The match board should fill from the WebSocket event (poll is a fallback). Quality score and team averages appear on the board.
+3. Click `player11`, **Join selected** — stays `QUEUED`. **Leave selected** returns `IDLE`.
+4. **MMR:** queue all 20. The lower-rated band should match first; 800-vs-1940 should not form immediately.
+5. **Parties:** click **Demo: party of 3 + 7 solos**. `player01`–`player03` must land on the same team. Leader **Leave selected** dequeues the whole party.
+6. Error cases: re-join a `MATCHED` player → **409**. Unknown UUID → **404**. Empty mode/region → **400**.
 
 Rebuild only the UI after static file changes: `docker compose up --build frontend`.
 
@@ -84,13 +84,19 @@ Full request/response examples: [docs/api.md](docs/api.md).
 | Method | Path | Notes |
 |---|---|---|
 | `GET` | `/healthz` | Liveness |
-| `POST` | `/matchmaking/join` | Body: `player_id`, `game_mode`, `region` |
-| `POST` | `/matchmaking/leave` | Body: `player_id`. Only from `QUEUED` |
+| `POST` | `/matchmaking/join` | Body: `player_id`, `game_mode`, `region`. Leader join queues the whole party |
+| `POST` | `/matchmaking/leave` | Body: `player_id`. Leader leave dequeues the party |
 | `GET` | `/matchmaking/status?player_id=` | `IDLE`, `QUEUED`, or `MATCHED` |
+| `GET` | `/ws/matchmaking?player_id=` | WebSocket: `QUEUE_JOINED`, `QUEUE_UPDATED`, `MATCH_FOUND` |
 | `GET` | `/players/{playerId}` | Seed player profile |
-| `GET` | `/matches/{matchId}` | Two teams of 5 after a match |
+| `GET` | `/matches/{matchId}` | Two teams of 5, quality score |
+| `POST` | `/parties` | Body: `leader_id` |
+| `GET` | `/parties/{partyId}` | Party + members |
+| `POST` | `/parties/{partyId}/members` | Body: `player_id` |
+| `DELETE` | `/parties/{partyId}/members/{playerId}` | Query: `actor_id` |
+| `POST` | `/parties/{partyId}/disband` | Body: `leader_id` |
 
-State machine in V1: `IDLE → QUEUED → MATCHED`. Leave: `QUEUED → IDLE`. `MATCHED` is terminal until Redis is cleared.
+State machine: `IDLE → QUEUED → MATCHED`. Leave: `QUEUED → IDLE`. Leader leave dequeues the whole party. `MATCHED` is terminal until Redis is cleared.
 
 ## Verify V1 (10-player match)
 
@@ -159,9 +165,11 @@ docker compose --profile test run --rm test
 
 ## Layout
 
-- `cmd/api` — REST server
+- `cmd/api` — REST + WebSocket server
 - `cmd/worker` — match loop
-- `internal/matchmaking` — join/leave/status, ranking, snake-draft teams
+- `internal/matchmaking` — join/leave/status, expanding MMR, party packing, snake-draft teams
+- `internal/notification` — WebSocket hub + Redis pub/sub events
+- `internal/party` — party domain
 - `internal/queue` — Redis queue, Lua join/leave/claim
 - `internal/repository` — Postgres
 - `migrations/` — schema + seed players

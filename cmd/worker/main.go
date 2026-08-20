@@ -9,6 +9,7 @@ import (
 
 	"bematchservice/internal/config"
 	"bematchservice/internal/matchmaking"
+	"bematchservice/internal/notification"
 	"bematchservice/internal/queue"
 	"bematchservice/internal/repository"
 )
@@ -44,6 +45,13 @@ func run(log *slog.Logger) error {
 		return err
 	}
 
-	worker := matchmaking.NewWorker(q, repository.NewMatchRepo(pool), cfg, log)
+	worker := matchmaking.NewWorker(
+		q,
+		repository.NewMatchRepo(pool),
+		repository.NewPartyRepo(pool),
+		notification.NewBus(rdb, log),
+		cfg,
+		log,
+	)
 	return worker.Run(ctx)
 }

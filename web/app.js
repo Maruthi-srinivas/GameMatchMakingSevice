@@ -17,6 +17,9 @@ const state = {
   lastMatchId: "",
   pollTimer: null,
   healthTimer: null,
+  sockets: {},
+  wsCount: 0,
+  party: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -80,6 +83,7 @@ function renderRoster() {
     const st = state.statuses[player.id] || {};
     const status = st.status || "—";
     const queue = st.game_mode && st.region ? `${st.game_mode}:${st.region}` : "—";
+    const party = st.party_id ? `<span class="match-id">${st.party_id.slice(0, 8)}</span>` : "—";
     const match = st.match_id
       ? `<span class="match-id">${st.match_id}</span>`
       : "—";
@@ -93,6 +97,7 @@ function renderRoster() {
         <td>${player.rating}</td>
         <td><span class="badge ${badgeClass}">${status}</span></td>
         <td>${queue}</td>
+        <td>${party}</td>
         <td>${match}</td>
       </tr>
     `;
@@ -116,10 +121,19 @@ function renderMatch(match) {
     return;
   }
   $("match-meta").textContent =
-    `${match.id} · ${match.game_mode}:${match.region} · ${match.status}`;
+    `${match.id} · ${match.game_mode}:${match.region} · ${match.status}` +
+    (match.quality_score !== undefined
+      ? ` · quality ${match.quality_score} · spread ${match.rating_spread} · team Δ ${match.team_delta}`
+      : "");
   $("match-lookup").value = match.id;
   for (const team of match.teams) {
-    const ul = $("teams").children[team.team - 1]?.querySelector("ul");
+    const col = $("teams").children[team.team - 1];
+    if (!col) continue;
+    const heading = col.querySelector("h3");
+    if (heading && team.avg_rating !== undefined) {
+      heading.textContent = `Team ${team.team} (avg ${team.avg_rating})`;
+    }
+    const ul = col.querySelector("ul");
     if (!ul) continue;
     ul.innerHTML = (team.players || [])
       .map((p) => `<li><span>${p.username}</span><span>${p.rating_at_match}</span></li>`)
@@ -151,6 +165,12 @@ async function leavePlayers(ids) {
     await api("POST", "/matchmaking/leave", { player_id });
   }
   await refreshStatuses();
+}
+
+let refreshSoonTimer = null;
+function refreshSoon() {
+  clearTimeout(refreshSoonTimer);
+  refreshSoonTimer = setTimeout(refreshStatuses, 250);
 }
 
 async function refreshStatuses() {
@@ -268,6 +288,132 @@ function bindEvents() {
       renderMatch(res.data);
     }
   };
+
+  $("btn-create-party").onclick = async () => {
+    const ids = selectedIds();
+    if (!ids.length) return;
+    const res = await api("POST", "/parties", { leader_id: ids[0] });
+    showParty(res);
+  };
+  $("btn-add-members").onclick = async () => {
+    if (!state.party?.id) return;
+    for (const id of selectedIds()) {
+      if (id === state.party.leader_id) continue;
+      const res = await api("POST", `/parties/${state.party.id}/members`, { player_id: id });
+      showParty(res);
+    }
+  };
+  $("btn-queue-party").onclick = async () => {
+    if (!state.party?.leader_id) return;
+    await api("POST", "/matchmaking/join", {
+      player_id: state.party.leader_id,
+      game_mode: gameMode(),
+      region: region(),
+    });
+    await refreshStatuses();
+  };
+  $("btn-disband-party").onclick = async () => {
+    if (!state.party?.id) return;
+    const res = await api("POST", `/parties/${state.party.id}/disband`, {
+      leader_id: state.party.leader_id,
+    });
+    if (res.ok) {
+      state.party = null;
+      $("party-result").textContent = JSON.stringify(res.data, null, 2);
+    } else {
+      showParty(res);
+    }
+  };
+  $("btn-demo-party").onclick = async () => {
+    const leader = SEED_PLAYERS[0].id;
+    const members = SEED_PLAYERS.slice(1, 3).map((p) => p.id);
+    const solos = SEED_PLAYERS.slice(3, 10).map((p) => p.id);
+    let res = await api("POST", "/parties", { leader_id: leader });
+    showParty(res);
+    if (!res.ok) return;
+    for (const id of members) {
+      res = await api("POST", `/parties/${state.party.id}/members`, { player_id: id });
+      showParty(res);
+    }
+    await api("POST", "/matchmaking/join", {
+      player_id: leader,
+      game_mode: gameMode(),
+      region: region(),
+    });
+    await joinPlayers(solos);
+  };
+}
+
+function showParty(res) {
+  $("party-result").textContent = JSON.stringify({ status: res.status, body: res.data }, null, 2);
+  if (res.ok && res.data?.id) {
+    state.party = res.data;
+  }
+}
+
+function wsURL(playerId) {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  return `${proto}://${location.host}/ws/matchmaking?player_id=${playerId}`;
+}
+
+function updateWsBadge() {
+  const el = $("ws-health");
+  const n = state.wsCount;
+  el.classList.toggle("ok", n > 0);
+  el.classList.toggle("bad", n === 0);
+  $("ws-label").textContent = `WS ${n}/${SEED_PLAYERS.length}`;
+}
+
+function connectSocket(playerId) {
+  if (state.sockets[playerId] && state.sockets[playerId].readyState <= 1) {
+    return;
+  }
+  const ws = new WebSocket(wsURL(playerId));
+  state.sockets[playerId] = ws;
+  ws.onopen = () => {
+    state.wsCount = Object.values(state.sockets).filter((s) => s.readyState === 1).length;
+    updateWsBadge();
+  };
+  ws.onmessage = (ev) => {
+    let data = ev.data;
+    try {
+      data = JSON.parse(ev.data);
+    } catch {
+      data = { raw: ev.data };
+    }
+    addLog("WS", data.type || "event", 200, data);
+    if (data.type === "MATCH_FOUND" && data.match_id && data.match_id !== state.lastMatchId) {
+      if (data.teams) {
+        state.lastMatchId = data.match_id;
+        renderMatch({
+          id: data.match_id,
+          game_mode: data.game_mode,
+          region: data.region,
+          status: "MATCHED",
+          teams: data.teams,
+        });
+      }
+      api("GET", `/matches/${data.match_id}`).then((res) => {
+        if (res.ok) {
+          state.lastMatchId = data.match_id;
+          renderMatch(res.data);
+        }
+      });
+      refreshSoon();
+    }
+    if (data.type === "QUEUE_JOINED" || data.type === "QUEUE_UPDATED") {
+      refreshSoon();
+    }
+  };
+  ws.onclose = () => {
+    state.wsCount = Object.values(state.sockets).filter((s) => s.readyState === 1).length;
+    updateWsBadge();
+    setTimeout(() => connectSocket(playerId), 2000);
+  };
+}
+
+function connectAllSockets() {
+  SEED_PLAYERS.forEach((p) => connectSocket(p.id));
 }
 
 function start() {
@@ -275,6 +421,7 @@ function start() {
   renderRoster();
   renderMatch(null);
   checkHealth();
+  connectAllSockets();
   setPolling($("poll-toggle").checked);
   state.healthTimer = setInterval(checkHealth, HEALTH_MS);
 }

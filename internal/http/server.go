@@ -13,16 +13,20 @@ import (
 	"github.com/google/uuid"
 
 	"bematchservice/internal/matchmaking"
+	"bematchservice/internal/notification"
+	"bematchservice/internal/party"
 	"bematchservice/internal/repository"
 )
 
 type Server struct {
 	svc *matchmaking.Service
+	hub *notification.Hub
+	bus *notification.Bus
 	log *slog.Logger
 }
 
-func New(svc *matchmaking.Service, log *slog.Logger) http.Handler {
-	s := &Server{svc: svc, log: log}
+func New(svc *matchmaking.Service, hub *notification.Hub, bus *notification.Bus, log *slog.Logger) http.Handler {
+	s := &Server{svc: svc, hub: hub, bus: bus, log: log}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("POST /matchmaking/join", s.join)
@@ -30,11 +34,18 @@ func New(svc *matchmaking.Service, log *slog.Logger) http.Handler {
 	mux.HandleFunc("GET /matchmaking/status", s.status)
 	mux.HandleFunc("GET /matches/{matchId}", s.getMatch)
 	mux.HandleFunc("GET /players/{playerId}", s.getPlayer)
-	return withJSON(withLog(log, mux))
+	mux.HandleFunc("GET /ws/matchmaking", s.wsMatchmaking)
+	mux.HandleFunc("POST /parties", s.createParty)
+	mux.HandleFunc("GET /parties/{partyId}", s.getParty)
+	mux.HandleFunc("POST /parties/{partyId}/members", s.addPartyMember)
+	mux.HandleFunc("DELETE /parties/{partyId}/members/{playerId}", s.removePartyMember)
+	mux.HandleFunc("POST /parties/{partyId}/disband", s.disbandParty)
+	return withLog(log, mux)
 }
 
 type playerBody struct {
 	PlayerID string `json:"player_id"`
+	LeaderID string `json:"leader_id"`
 	GameMode string `json:"game_mode"`
 	Region   string `json:"region"`
 }
@@ -45,6 +56,7 @@ type statusResponse struct {
 	GameMode string `json:"game_mode,omitempty"`
 	Region   string `json:"region,omitempty"`
 	MatchID  string `json:"match_id,omitempty"`
+	PartyID  string `json:"party_id,omitempty"`
 }
 
 type errorResponse struct {
@@ -153,34 +165,168 @@ func (s *Server) getMatch(w http.ResponseWriter, r *http.Request) {
 		1: {},
 		2: {},
 	}
+	sum := map[int]int{1: 0, 2: 0}
 	for _, p := range m.Players {
 		entry := map[string]any{
-			"player_id":        p.PlayerID.String(),
-			"username":         p.Username,
-			"rating_at_match":  p.RatingAtMatch,
+			"player_id":       p.PlayerID.String(),
+			"username":        p.Username,
+			"rating_at_match": p.RatingAtMatch,
 		}
 		teams[p.Team] = append(teams[p.Team], entry)
+		sum[p.Team] += p.RatingAtMatch
+	}
+	avg := func(team int) int {
+		n := len(teams[team])
+		if n == 0 {
+			return 0
+		}
+		return sum[team] / n
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":         m.ID.String(),
-		"game_mode":  m.GameMode,
-		"region":     m.Region,
-		"status":     m.Status,
-		"created_at": m.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"id":             m.ID.String(),
+		"game_mode":      m.GameMode,
+		"region":         m.Region,
+		"status":         m.Status,
+		"quality_score":  m.QualityScore,
+		"rating_spread":  m.RatingSpread,
+		"team_delta":     m.TeamDelta,
+		"created_at":     m.CreatedAt.UTC().Format(time.RFC3339Nano),
 		"teams": []map[string]any{
-			{"team": 1, "players": teams[1]},
-			{"team": 2, "players": teams[2]},
+			{"team": 1, "avg_rating": avg(1), "players": teams[1]},
+			{"team": 2, "avg_rating": avg(2), "players": teams[2]},
 		},
 	})
 }
 
+func (s *Server) createParty(w http.ResponseWriter, r *http.Request) {
+	var body playerBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	leaderID, err := uuid.Parse(strings.TrimSpace(firstNonEmpty(body.LeaderID, body.PlayerID)))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "leader_id must be a UUID")
+		return
+	}
+	p, err := s.svc.CreateParty(r.Context(), leaderID)
+	if err != nil {
+		s.writeSvcError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, partyJSON(p))
+}
+
+func (s *Server) getParty(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("partyId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "partyId must be a UUID")
+		return
+	}
+	p, err := s.svc.GetParty(r.Context(), id)
+	if err != nil {
+		s.writeSvcError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, partyJSON(p))
+}
+
+func (s *Server) addPartyMember(w http.ResponseWriter, r *http.Request) {
+	partyID, err := uuid.Parse(r.PathValue("partyId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "partyId must be a UUID")
+		return
+	}
+	var body playerBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	playerID, err := uuid.Parse(strings.TrimSpace(body.PlayerID))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "player_id must be a UUID")
+		return
+	}
+	p, err := s.svc.AddPartyMember(r.Context(), partyID, playerID)
+	if err != nil {
+		s.writeSvcError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, partyJSON(p))
+}
+
+func (s *Server) removePartyMember(w http.ResponseWriter, r *http.Request) {
+	partyID, err := uuid.Parse(r.PathValue("partyId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "partyId must be a UUID")
+		return
+	}
+	memberID, err := uuid.Parse(r.PathValue("playerId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "playerId must be a UUID")
+		return
+	}
+	actorRaw := strings.TrimSpace(r.URL.Query().Get("actor_id"))
+	if actorRaw == "" {
+		actorRaw = memberID.String()
+	}
+	actorID, err := uuid.Parse(actorRaw)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "actor_id must be a UUID")
+		return
+	}
+	p, err := s.svc.RemovePartyMember(r.Context(), partyID, actorID, memberID)
+	if err != nil {
+		s.writeSvcError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, partyJSON(p))
+}
+
+func (s *Server) disbandParty(w http.ResponseWriter, r *http.Request) {
+	partyID, err := uuid.Parse(r.PathValue("partyId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "partyId must be a UUID")
+		return
+	}
+	var body playerBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	leaderID, err := uuid.Parse(strings.TrimSpace(firstNonEmpty(body.LeaderID, body.PlayerID)))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "leader_id must be a UUID")
+		return
+	}
+	if err := s.svc.DisbandParty(r.Context(), partyID, leaderID); err != nil {
+		s.writeSvcError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "DISBANDED", "id": partyID.String()})
+}
+
 func (s *Server) writeSvcError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, matchmaking.ErrPlayerNotFound), errors.Is(err, repository.ErrNotFound):
+	case errors.Is(err, matchmaking.ErrPlayerNotFound), errors.Is(err, matchmaking.ErrPartyNotFound), errors.Is(err, repository.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not found")
 	case errors.Is(err, matchmaking.ErrConflict):
 		writeError(w, http.StatusConflict, "player already queued or matched")
+	case errors.Is(err, matchmaking.ErrAlreadyInParty):
+		writeError(w, http.StatusConflict, "player already in a party")
+	case errors.Is(err, matchmaking.ErrPartyFull):
+		writeError(w, http.StatusConflict, "party is full")
+	case errors.Is(err, matchmaking.ErrPartyTooLarge):
+		writeError(w, http.StatusBadRequest, "party larger than 5 cannot queue")
+	case errors.Is(err, matchmaking.ErrPartyNotOpen):
+		writeError(w, http.StatusConflict, "party is not open")
+	case errors.Is(err, matchmaking.ErrNotLeader):
+		writeError(w, http.StatusConflict, "only the party leader can perform this action")
+	case errors.Is(err, matchmaking.ErrMemberCannotLeave):
+		writeError(w, http.StatusConflict, "party members cannot leave the queue independently")
+	case errors.Is(err, matchmaking.ErrMemberCannotJoin):
+		writeError(w, http.StatusConflict, "party members must be queued by the leader")
 	default:
 		s.log.Error("request failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
@@ -197,7 +343,38 @@ func toStatusResponse(st matchmaking.Status) statusResponse {
 	if st.MatchID != uuid.Nil {
 		resp.MatchID = st.MatchID.String()
 	}
+	if st.PartyID != uuid.Nil {
+		resp.PartyID = st.PartyID.String()
+	}
 	return resp
+}
+
+func partyJSON(p party.Party) map[string]any {
+	members := make([]map[string]any, 0, len(p.Members))
+	for _, m := range p.Members {
+		members = append(members, map[string]any{
+			"player_id": m.PlayerID.String(),
+			"username":  m.Username,
+			"rating":    m.Rating,
+			"leader":    m.PlayerID == p.LeaderID,
+		})
+	}
+	return map[string]any{
+		"id":         p.ID.String(),
+		"leader_id":  p.LeaderID.String(),
+		"status":     p.Status,
+		"created_at": p.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"members":    members,
+	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func decodeJSON(r *http.Request, dst any) error {
@@ -222,13 +399,6 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, errorResponse{Error: msg})
-}
-
-func withJSON(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		next.ServeHTTP(w, r)
-	})
 }
 
 func withLog(log *slog.Logger, next http.Handler) http.Handler {

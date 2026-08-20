@@ -16,6 +16,10 @@ type Config struct {
 	QueueTTL        time.Duration
 	CandidateWindow int
 	Queues          []QueueRef
+	MMRBaseRange    int
+	MMRExpandEvery  time.Duration
+	MMRExpandBy     int
+	MMRMaxRange     int
 }
 
 type QueueRef struct {
@@ -36,6 +40,22 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	mmrBase, err := envInt("MMR_BASE_RANGE", 300)
+	if err != nil {
+		return Config{}, err
+	}
+	mmrEvery, err := envInt("MMR_EXPAND_EVERY_MS", 5000)
+	if err != nil {
+		return Config{}, err
+	}
+	mmrBy, err := envInt("MMR_EXPAND_BY", 50)
+	if err != nil {
+		return Config{}, err
+	}
+	mmrMax, err := envInt("MMR_MAX_RANGE", 2000)
+	if err != nil {
+		return Config{}, err
+	}
 
 	cfg := Config{
 		DatabaseURL:     env("DATABASE_URL", "postgres://matchmaking:matchmaking@postgres:5432/matchmaking?sslmode=disable"),
@@ -45,6 +65,10 @@ func Load() (Config, error) {
 		QueueTTL:        time.Duration(ttlSec) * time.Second,
 		CandidateWindow: window,
 		Queues:          parseQueues(env("QUEUES", "ranked_5v5:na")),
+		MMRBaseRange:    mmrBase,
+		MMRExpandEvery:  time.Duration(mmrEvery) * time.Millisecond,
+		MMRExpandBy:     mmrBy,
+		MMRMaxRange:     mmrMax,
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")
