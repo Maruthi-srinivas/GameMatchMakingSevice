@@ -1,0 +1,11 @@
+.git
+.idea
+.vscode
+.tmp
+tmp
+bin
+*.pdf
+*.md
+.env
+.gitignore
+Makefile

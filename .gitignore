@@ -1,0 +1,8 @@
+.env
+.idea/
+.vscode/
+tmp/
+bin/
+*.exe
+*.test
+*.out

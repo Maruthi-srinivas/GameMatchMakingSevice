@@ -1,0 +1,131 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: matchmaking-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-matchmaking}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-matchmaking}
+      POSTGRES_DB: ${POSTGRES_DB:-matchmaking}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-matchmaking} -d ${POSTGRES_DB:-matchmaking}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - matchmaking-net
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: matchmaking-redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - matchmaking-net
+    restart: unless-stopped
+
+  migrations:
+    build:
+      context: .
+      dockerfile: docker/migrations/Dockerfile
+    container_name: matchmaking-migrations
+    command:
+      - -path=/migrations
+      - -database
+      - postgres://${POSTGRES_USER:-matchmaking}:${POSTGRES_PASSWORD:-matchmaking}@postgres:5432/${POSTGRES_DB:-matchmaking}?sslmode=disable
+      - up
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - matchmaking-net
+    restart: on-failure
+
+  api:
+    image: bematch-backend:local
+    build:
+      context: .
+      dockerfile: docker/backend/Dockerfile
+    container_name: matchmaking-api
+    command: ["/app/api"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgres://matchmaking:matchmaking@postgres:5432/matchmaking?sslmode=disable}
+      REDIS_ADDR: ${REDIS_ADDR:-redis:6379}
+      HTTP_ADDR: ${HTTP_ADDR:-:8080}
+      QUEUE_TTL_SECONDS: ${QUEUE_TTL_SECONDS:-1800}
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrations:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - matchmaking-net
+    restart: unless-stopped
+
+  worker:
+    image: bematch-backend:local
+    build:
+      context: .
+      dockerfile: docker/backend/Dockerfile
+    container_name: matchmaking-worker
+    command: ["/app/worker"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgres://matchmaking:matchmaking@postgres:5432/matchmaking?sslmode=disable}
+      REDIS_ADDR: ${REDIS_ADDR:-redis:6379}
+      WORKER_TICK_MS: ${WORKER_TICK_MS:-500}
+      QUEUE_TTL_SECONDS: ${QUEUE_TTL_SECONDS:-1800}
+      CANDIDATE_WINDOW: ${CANDIDATE_WINDOW:-30}
+      QUEUES: ${QUEUES:-ranked_5v5:na}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrations:
+        condition: service_completed_successfully
+    networks:
+      - matchmaking-net
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend/Dockerfile
+    container_name: matchmaking-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - matchmaking-net
+    restart: unless-stopped
+
+  test:
+    profiles: ["test"]
+    image: golang:1.23-alpine
+    working_dir: /src
+    volumes:
+      - .:/src
+    command: ["go", "test", "./..."]
+
+volumes:
+  postgres_data:
+
+networks:
+  matchmaking-net:
+    name: matchmaking-net

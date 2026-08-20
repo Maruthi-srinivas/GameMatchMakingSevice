@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Matchmaking Test Console</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Matchmaking Test Console</h1>
+      <p>V1 harness for join / leave / status / match</p>
+    </div>
+    <div class="topbar-controls">
+      <div class="health" id="health">
+        <span class="dot"></span>
+        <span id="health-label">checking…</span>
+      </div>
+      <label class="toggle">
+        <input type="checkbox" id="poll-toggle" checked>
+        Auto-poll
+      </label>
+      <label>
+        Mode
+        <input type="text" id="game-mode" value="ranked_5v5" spellcheck="false">
+      </label>
+      <label>
+        Region
+        <input type="text" id="region" value="na" spellcheck="false">
+      </label>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel roster-panel">
+      <div class="panel-head">
+        <h2>Seed roster</h2>
+        <div class="counts" id="status-counts"></div>
+      </div>
+      <div class="actions">
+        <button type="button" id="btn-select-all">Select all</button>
+        <button type="button" id="btn-select-none">Select none</button>
+        <button type="button" class="primary" id="btn-join">Join selected</button>
+        <button type="button" id="btn-leave">Leave selected</button>
+        <button type="button" class="accent" id="btn-queue-10">Queue first 10</button>
+        <button type="button" id="btn-refresh">Refresh now</button>
+      </div>
+      <table id="roster">
+        <thead>
+          <tr>
+            <th></th>
+            <th>Player</th>
+            <th>Rating</th>
+            <th>Status</th>
+            <th>Queue</th>
+            <th>Match</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <aside class="side">
+      <section class="panel">
+        <h2>Lookup</h2>
+        <p class="hint">Use a seed UUID, a garbage value (400), or an unknown UUID (404).</p>
+        <label>
+          Player UUID
+          <input type="text" id="player-lookup" spellcheck="false" placeholder="00000000-0000-4000-8000-000000000001">
+        </label>
+        <div class="actions">
+          <button type="button" id="btn-get-player">GET /players</button>
+          <button type="button" id="btn-get-status">GET /status</button>
+          <button type="button" id="btn-unknown">Unknown UUID (404)</button>
+        </div>
+        <label>
+          Match UUID
+          <input type="text" id="match-lookup" spellcheck="false" placeholder="from MATCHED status">
+        </label>
+        <div class="actions">
+          <button type="button" id="btn-get-match">GET /matches</button>
+        </div>
+        <pre class="json" id="lookup-result">No lookup yet.</pre>
+      </section>
+
+      <section class="panel">
+        <h2>Match board</h2>
+        <p class="hint" id="match-meta">Queue 10 players to form a 5v5.</p>
+        <div class="teams" id="teams">
+          <div class="team">
+            <h3>Team 1</h3>
+            <ul></ul>
+          </div>
+          <div class="team">
+            <h3>Team 2</h3>
+            <ul></ul>
+          </div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <section class="panel log-panel">
+    <div class="panel-head">
+      <h2>Request log</h2>
+      <button type="button" id="btn-clear-log">Clear</button>
+    </div>
+    <ol id="log"></ol>
+  </section>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,95 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	DatabaseURL     string
+	RedisAddr       string
+	HTTPAddr        string
+	WorkerTick      time.Duration
+	QueueTTL        time.Duration
+	CandidateWindow int
+	Queues          []QueueRef
+}
+
+type QueueRef struct {
+	Mode   string
+	Region string
+}
+
+func Load() (Config, error) {
+	tickMS, err := envInt("WORKER_TICK_MS", 500)
+	if err != nil {
+		return Config{}, err
+	}
+	ttlSec, err := envInt("QUEUE_TTL_SECONDS", 1800)
+	if err != nil {
+		return Config{}, err
+	}
+	window, err := envInt("CANDIDATE_WINDOW", 30)
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg := Config{
+		DatabaseURL:     env("DATABASE_URL", "postgres://matchmaking:matchmaking@postgres:5432/matchmaking?sslmode=disable"),
+		RedisAddr:       env("REDIS_ADDR", "redis:6379"),
+		HTTPAddr:        env("HTTP_ADDR", ":8080"),
+		WorkerTick:      time.Duration(tickMS) * time.Millisecond,
+		QueueTTL:        time.Duration(ttlSec) * time.Second,
+		CandidateWindow: window,
+		Queues:          parseQueues(env("QUEUES", "ranked_5v5:na")),
+	}
+	if cfg.DatabaseURL == "" {
+		return Config{}, fmt.Errorf("DATABASE_URL is required")
+	}
+	if cfg.RedisAddr == "" {
+		return Config{}, fmt.Errorf("REDIS_ADDR is required")
+	}
+	if len(cfg.Queues) == 0 {
+		return Config{}, fmt.Errorf("QUEUES must contain at least one mode:region pair")
+	}
+	return cfg, nil
+}
+
+func env(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	return n, nil
+}
+
+func parseQueues(raw string) []QueueRef {
+	parts := strings.Split(raw, ",")
+	out := make([]QueueRef, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		mode, region, ok := strings.Cut(part, ":")
+		if !ok || mode == "" || region == "" {
+			continue
+		}
+		out = append(out, QueueRef{Mode: mode, Region: region})
+	}
+	return out
+}
