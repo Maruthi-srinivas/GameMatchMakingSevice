@@ -1,6 +1,6 @@
 # Game Matchmaking Service (V5)
 
-Docker-first 5v5 matchmaking backend. The host only needs **Docker Desktop** (or Docker Engine + Compose). Do not install Go, Redis, or PostgreSQL locally.
+Docker-first 5v5 matchmaking backend. The host only needs **Docker Desktop** (or Docker Engine + Compose). Do not install Go, Node, Redis, or PostgreSQL locally.
 
 V5 adds REST join/leave/status, a worker that matches **10 players into two teams of 5**, Redis queues, Postgres persistence, **WebSocket events**, **expanding MMR windows**, **party matchmaking**, and **ping-aware regional queues**. There is no game-server simulator yet.
 
@@ -11,7 +11,7 @@ cp .env.example .env   # optional; compose has the same defaults
 docker compose up --build
 ```
 
-Wait until `api` is healthy, then the API is at `http://localhost:8080` and the test UI is at `http://localhost:3000`.
+Wait until `api` is healthy, then the API is at `http://localhost:8080` and the lobby UI is at `http://localhost:3000`.
 
 ### Useful commands
 
@@ -31,9 +31,9 @@ docker compose down -v   # destroys the postgres volume; use carefully
 
 If you have `make`: `make up`, `make down`, `make logs-api`, `make test`.
 
-## Test UI
+## Lobby UI
 
-A vanilla HTML console is served by nginx on port 3000 and proxies the APIs and WebSocket (no CORS, no npm).
+A React lobby is built inside Docker (Vite) and served by nginx on port 3000. nginx proxies the APIs and WebSocket (no CORS, no host Node/npm).
 
 ```bash
 docker compose up --build
@@ -41,19 +41,23 @@ docker compose up --build
 
 Open [http://localhost:3000](http://localhost:3000). Then:
 
-1. Confirm **API ok** and **WS 20/20**.
-2. Click **Queue first 10**. Watch `QUEUE_JOINED` / `MATCH_FOUND` in the log. The match board should fill from the WebSocket event (poll is a fallback). Quality score, team averages, and ping stats appear on the board.
-3. Click `player11`, **Join selected** — stays `QUEUED`. **Leave selected** returns `IDLE`.
-4. **Ping:** click **Demo: mixed ping**. Five low-ping NA players and five high-ping NA players with overlapping ratings stay `QUEUED` until the ping window expands.
-5. **Regions:** click an EU player (`player16`–`player20`) to set the region field to `eu`. NA and EU never share a match.
-6. **Parties:** click **Demo: party of 3 + 7 solos**. `player01`–`player03` must land on the same team. Leader **Leave selected** dequeues the whole party.
-7. Error cases: re-join a `MATCHED` player → **409**. Unknown UUID → **404**. Empty mode/region → **400**.
+1. Pick an agent on the roster. `QUEUED` / `MATCHED` cards are locked.
+2. Invite same-region idle agents into your party (max 5). They stay on your team when a match forms.
+3. Click **Find Match**. The client silently fills remaining seats in your region with similar rating and ping so a 5v5 can form. Cancel dequeues you, your party, and those fillers.
+4. Wait for the cinematic **MATCH FOUND** board (WebSocket `MATCH_FOUND`, with status poll as fallback). Quality score, team averages, and ping stats appear there.
+5. **Back to roster** returns to agent select. `MATCHED` is terminal until Redis is cleared, so those ten agents stay locked. Pick remaining idle agents to play again, or reset the pool:
 
-Rebuild only the UI after static file changes: `docker compose up --build frontend`.
+```bash
+docker compose restart redis
+```
+
+6. EU agents (`player16`–`player25`) only match with EU. NA and EU never share a match.
+
+Rebuild only the UI after frontend changes: `docker compose up --build frontend`.
 
 ## Seed players
 
-Migrations insert 20 demo players in region `na`. Use these UUIDs as `player_id`:
+Migrations insert 25 demo players (15 NA, 10 EU). The lobby shows game-style agent names; APIs still use these usernames and UUIDs as `player_id`:
 
 | Username | UUID | Rating | Region | Ping |
 |---|---|---|---|---|
@@ -77,6 +81,11 @@ Migrations insert 20 demo players in region `na`. Use these UUIDs as `player_id`
 | player18 | `00000000-0000-4000-8000-000000000018` | 920 | eu | 40ms |
 | player19 | `00000000-0000-4000-8000-000000000019` | 980 | eu | 45ms |
 | player20 | `00000000-0000-4000-8000-000000000020` | 1040 | eu | 50ms |
+| player21 | `00000000-0000-4000-8000-000000000021` | 860 | eu | 33ms |
+| player22 | `00000000-0000-4000-8000-000000000022` | 920 | eu | 37ms |
+| player23 | `00000000-0000-4000-8000-000000000023` | 980 | eu | 41ms |
+| player24 | `00000000-0000-4000-8000-000000000024` | 1040 | eu | 46ms |
+| player25 | `00000000-0000-4000-8000-000000000025` | 1100 | eu | 52ms |
 
 The worker watches `QUEUES=ranked_5v5:na,ranked_5v5:eu`. Ping comes from `players.latency_ms` (not the join body). NA and EU never mix.
 
@@ -176,7 +185,7 @@ docker compose --profile test run --rm test
 - `internal/queue` — Redis queue, Lua join/leave/claim
 - `internal/repository` — Postgres
 - `migrations/` — schema + seed players
-- `web/` — vanilla test console
+- `web/` — React lobby (Vite); built in the frontend image
 - `docker/` — Dockerfiles (API, worker, migrations, frontend)
 
 Code changes: rebuild with `docker compose up --build api worker`. UI changes: `docker compose up --build frontend`.
