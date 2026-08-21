@@ -27,6 +27,7 @@ local rating = ARGV[4]
 local joinedAt = ARGV[5]
 local ttl = tonumber(ARGV[6])
 local partyID = ARGV[7] or ''
+local latency = ARGV[8] or '0'
 
 local status = redis.call('HGET', stateKey, 'status')
 if status == 'QUEUED' then
@@ -44,7 +45,7 @@ end
 redis.call('HSET', stateKey, 'status', 'QUEUED', 'mode', mode, 'region', region, 'match_id', '', 'party_id', partyID)
 redis.call('EXPIRE', stateKey, ttl)
 redis.call('ZADD', queueKey, joinedAt, playerID)
-redis.call('HSET', entryKey, 'mode', mode, 'region', region, 'rating', rating, 'joined_at', joinedAt, 'party_id', partyID)
+redis.call('HSET', entryKey, 'mode', mode, 'region', region, 'rating', rating, 'latency', latency, 'joined_at', joinedAt, 'party_id', partyID)
 redis.call('EXPIRE', entryKey, ttl)
 return 'OK'
 `
@@ -59,7 +60,7 @@ local n = tonumber(ARGV[6])
 local queueKey = 'queue:' .. mode .. ':' .. region
 
 for i = 0, n - 1 do
-  local pid = ARGV[7 + i * 2]
+  local pid = ARGV[7 + i * 3]
   local status = redis.call('HGET', 'player_state:' .. pid, 'status')
   if status == 'MATCHED' then
     return 'CONFLICT'
@@ -75,15 +76,16 @@ end
 
 local anyNew = false
 for i = 0, n - 1 do
-  local pid = ARGV[7 + i * 2]
-  local rating = ARGV[8 + i * 2]
+  local pid = ARGV[7 + i * 3]
+  local rating = ARGV[8 + i * 3]
+  local latency = ARGV[9 + i * 3]
   local status = redis.call('HGET', 'player_state:' .. pid, 'status')
   if status ~= 'QUEUED' then
     anyNew = true
     redis.call('HSET', 'player_state:' .. pid, 'status', 'QUEUED', 'mode', mode, 'region', region, 'match_id', '', 'party_id', partyID)
     redis.call('EXPIRE', 'player_state:' .. pid, ttl)
     redis.call('ZADD', queueKey, joinedAt, pid)
-    redis.call('HSET', 'queue_entry:' .. pid, 'mode', mode, 'region', region, 'rating', rating, 'joined_at', joinedAt, 'party_id', partyID)
+    redis.call('HSET', 'queue_entry:' .. pid, 'mode', mode, 'region', region, 'rating', rating, 'latency', latency, 'joined_at', joinedAt, 'party_id', partyID)
     redis.call('EXPIRE', 'queue_entry:' .. pid, ttl)
   end
 end
@@ -190,16 +192,17 @@ while i <= #ARGV do
   local rating = ARGV[i + 3]
   local joinedAt = ARGV[i + 4]
   local partyID = ARGV[i + 5]
+  local latency = ARGV[i + 6]
   local status = redis.call('HGET', 'player_state:' .. pid, 'status')
   if status == 'MATCHED' then
     local queueKey = 'queue:' .. mode .. ':' .. region
     redis.call('ZADD', queueKey, joinedAt, pid)
     redis.call('HSET', 'player_state:' .. pid, 'status', 'QUEUED', 'mode', mode, 'region', region, 'match_id', '', 'party_id', partyID)
     redis.call('EXPIRE', 'player_state:' .. pid, ttl)
-    redis.call('HSET', 'queue_entry:' .. pid, 'mode', mode, 'region', region, 'rating', rating, 'joined_at', joinedAt, 'party_id', partyID)
+    redis.call('HSET', 'queue_entry:' .. pid, 'mode', mode, 'region', region, 'rating', rating, 'latency', latency, 'joined_at', joinedAt, 'party_id', partyID)
     redis.call('EXPIRE', 'queue_entry:' .. pid, ttl)
   end
-  i = i + 6
+  i = i + 7
 end
 return 1
 `

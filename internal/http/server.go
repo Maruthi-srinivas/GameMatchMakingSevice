@@ -145,6 +145,7 @@ func (s *Server) getPlayer(w http.ResponseWriter, r *http.Request) {
 		"username":   p.Username,
 		"rating":     p.Rating,
 		"region":     p.Region,
+		"latency_ms": p.LatencyMs,
 		"created_at": p.CreatedAt.UTC().Format(time.RFC3339Nano),
 	})
 }
@@ -191,6 +192,8 @@ func (s *Server) getMatch(w http.ResponseWriter, r *http.Request) {
 		"quality_score":  m.QualityScore,
 		"rating_spread":  m.RatingSpread,
 		"team_delta":     m.TeamDelta,
+		"avg_latency_ms": m.AvgLatencyMs,
+		"latency_spread": m.LatencySpread,
 		"created_at":     m.CreatedAt.UTC().Format(time.RFC3339Nano),
 		"teams": []map[string]any{
 			{"team": 1, "avg_rating": avg(1), "players": teams[1]},
@@ -353,10 +356,11 @@ func partyJSON(p party.Party) map[string]any {
 	members := make([]map[string]any, 0, len(p.Members))
 	for _, m := range p.Members {
 		members = append(members, map[string]any{
-			"player_id": m.PlayerID.String(),
-			"username":  m.Username,
-			"rating":    m.Rating,
-			"leader":    m.PlayerID == p.LeaderID,
+			"player_id":  m.PlayerID.String(),
+			"username":   m.Username,
+			"rating":     m.Rating,
+			"latency_ms": m.LatencyMs,
+			"leader":     m.PlayerID == p.LeaderID,
 		})
 	}
 	return map[string]any{

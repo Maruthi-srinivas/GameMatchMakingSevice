@@ -51,7 +51,7 @@ func (r *PartyRepo) Create(ctx context.Context, leaderID uuid.UUID) (party.Party
 func (r *PartyRepo) Get(ctx context.Context, id uuid.UUID) (party.Party, error) {
 	const q = `
 		SELECT p.id, p.leader_id, p.status, p.created_at,
-		       pm.player_id, pl.username, pl.rating
+		       pm.player_id, pl.username, pl.rating, pl.latency_ms
 		FROM parties p
 		JOIN party_members pm ON pm.party_id = p.id
 		JOIN players pl ON pl.id = pm.player_id
@@ -68,7 +68,7 @@ func (r *PartyRepo) Get(ctx context.Context, id uuid.UUID) (party.Party, error) 
 	found := false
 	for rows.Next() {
 		var m party.Member
-		err := rows.Scan(&p.ID, &p.LeaderID, &p.Status, &p.CreatedAt, &m.PlayerID, &m.Username, &m.Rating)
+		err := rows.Scan(&p.ID, &p.LeaderID, &p.Status, &p.CreatedAt, &m.PlayerID, &m.Username, &m.Rating, &m.LatencyMs)
 		if err != nil {
 			return party.Party{}, fmt.Errorf("scan party: %w", err)
 		}

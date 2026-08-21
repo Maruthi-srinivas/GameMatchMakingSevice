@@ -11,11 +11,16 @@ import (
 
 func testMMR(now int64) MMRConfig {
 	return MMRConfig{
-		BaseRange:     300,
-		ExpandEveryMs: 5000,
-		ExpandBy:      50,
-		MaxRange:      2000,
-		NowMs:         now,
+		BaseRange:            300,
+		ExpandEveryMs:        5000,
+		ExpandBy:             50,
+		MaxRange:             2000,
+		NowMs:                now,
+		LatencyBase:          50,
+		LatencyExpandEveryMs: 5000,
+		LatencyExpandBy:      50,
+		LatencyMax:           400,
+		LatencyWeight:        2,
 	}
 }
 
@@ -211,10 +216,10 @@ func TestSelectUnitsSkipsPartyLargerThanFive(t *testing.T) {
 
 func TestComputeQuality(t *testing.T) {
 	q := ComputeQuality([]Assignment{
-		{Rating: 1000, Team: 1},
-		{Rating: 1100, Team: 1},
-		{Rating: 1000, Team: 2},
-		{Rating: 1100, Team: 2},
+		{Rating: 1000, LatencyMs: 30, Team: 1},
+		{Rating: 1100, LatencyMs: 40, Team: 1},
+		{Rating: 1000, LatencyMs: 30, Team: 2},
+		{Rating: 1100, LatencyMs: 40, Team: 2},
 	})
 	if q.RatingSpread != 100 {
 		t.Fatalf("spread %d want 100", q.RatingSpread)
@@ -222,8 +227,141 @@ func TestComputeQuality(t *testing.T) {
 	if q.TeamDelta != 0 {
 		t.Fatalf("delta %d want 0", q.TeamDelta)
 	}
-	if q.Score <= 0 {
-		t.Fatalf("score should be positive, got %d", q.Score)
+	if q.LatencySpread != 10 {
+		t.Fatalf("latency spread %d want 10", q.LatencySpread)
+	}
+	if q.AvgLatency != 35 {
+		t.Fatalf("avg latency %d want 35", q.AvgLatency)
+	}
+	if q.Score != 1000-100-10 {
+		t.Fatalf("score %d want 890", q.Score)
+	}
+}
+
+func TestSelectPlayersWaitsWhenPingBandsAreSplit(t *testing.T) {
+	cands := make([]queue.Candidate, 10)
+	for i := 0; i < 5; i++ {
+		cands[i] = queue.Candidate{
+			PlayerID:   uuid.MustParse("00000000-0000-4000-8000-0000000000" + twoDigit(i+1)),
+			Rating:     800 + i*10,
+			LatencyMs:  30,
+			JoinedAtMs: int64(i + 1),
+		}
+		cands[i+5] = queue.Candidate{
+			PlayerID:   uuid.MustParse("00000000-0000-4000-8000-0000000000" + twoDigit(i+11)),
+			Rating:     800 + i*10,
+			LatencyMs:  160,
+			JoinedAtMs: int64(i + 6),
+		}
+	}
+	cfg := MMRConfig{BaseRange: 300, ExpandEveryMs: 5000, ExpandBy: 50, MaxRange: 2000, NowMs: 20, LatencyBase: 50, LatencyExpandEveryMs: 5000, LatencyExpandBy: 50, LatencyMax: 400}
+	if got := SelectPlayers(cands, 10, cfg); got != nil {
+		t.Fatalf("expected no match while ping bands are split, got %d", len(got))
+	}
+}
+
+func TestSelectPlayersExpandsPingWindowWithWait(t *testing.T) {
+	cands := make([]queue.Candidate, 10)
+	for i := 0; i < 5; i++ {
+		cands[i] = queue.Candidate{
+			PlayerID:   uuid.MustParse("00000000-0000-4000-8000-0000000000" + twoDigit(i+1)),
+			Rating:     800 + i*10,
+			LatencyMs:  30,
+			JoinedAtMs: 1,
+		}
+		cands[i+5] = queue.Candidate{
+			PlayerID:   uuid.MustParse("00000000-0000-4000-8000-0000000000" + twoDigit(i+11)),
+			Rating:     800 + i*10,
+			LatencyMs:  160,
+			JoinedAtMs: 1,
+		}
+	}
+	cfg := MMRConfig{BaseRange: 300, ExpandEveryMs: 5000, ExpandBy: 50, MaxRange: 2000, NowMs: 1 + 20000, LatencyBase: 50, LatencyExpandEveryMs: 5000, LatencyExpandBy: 50, LatencyMax: 400}
+	got := SelectPlayers(cands, 10, cfg)
+	if len(got) != 10 {
+		t.Fatalf("got %d after ping window expand, want 10", len(got))
+	}
+}
+
+func TestSelectPlayersPrefersCloserPingCluster(t *testing.T) {
+	cands := make([]queue.Candidate, 20)
+	for i := 0; i < 10; i++ {
+		cands[i] = queue.Candidate{
+			PlayerID:   uuid.MustParse("00000000-0000-4000-8000-0000000000" + twoDigit(i+1)),
+			Rating:     1000,
+			LatencyMs:  30,
+			JoinedAtMs: int64(i + 1),
+		}
+		cands[i+10] = queue.Candidate{
+			PlayerID:   uuid.MustParse("00000000-0000-4000-8000-0000000000" + twoDigit(i+11)),
+			Rating:     1000,
+			LatencyMs:  80,
+			JoinedAtMs: int64(i + 20),
+		}
+	}
+	got := SelectPlayers(cands, 10, testMMR(50))
+	if len(got) != 10 {
+		t.Fatalf("got %d, want 10", len(got))
+	}
+	for _, c := range got {
+		if c.LatencyMs != 30 {
+			t.Fatalf("selected ping %d, want the 30ms cluster", c.LatencyMs)
+		}
+	}
+}
+
+func TestSelectUnitsFiltersSolosByPartyPing(t *testing.T) {
+	partyID := uuid.MustParse("00000000-0000-4000-8000-0000000000cc")
+	var cands []queue.Candidate
+	for i := 0; i < 3; i++ {
+		cands = append(cands, queue.Candidate{
+			PlayerID:   uuid.MustParse("00000000-0000-4000-8000-0000000000" + twoDigit(i+1)),
+			Rating:     900,
+			LatencyMs:  30,
+			JoinedAtMs: 1,
+			PartyID:    partyID,
+		})
+	}
+	for i := 3; i < 10; i++ {
+		cands = append(cands, queue.Candidate{
+			PlayerID:   uuid.MustParse("00000000-0000-4000-8000-0000000000" + twoDigit(i+1)),
+			Rating:     910,
+			LatencyMs:  32,
+			JoinedAtMs: 2,
+		})
+	}
+	for i := 10; i < 15; i++ {
+		cands = append(cands, queue.Candidate{
+			PlayerID:   uuid.MustParse("00000000-0000-4000-8000-0000000000" + twoDigit(i+1)),
+			Rating:     905,
+			LatencyMs:  170,
+			JoinedAtMs: 3,
+		})
+	}
+	packed := SelectUnits(GroupUnits(cands), 10, testMMR(50))
+	if FlattenCount(packed) != 10 {
+		t.Fatalf("packed %d players, want 10", FlattenCount(packed))
+	}
+	as := AssignPartyTeams(packed)
+	partyTeam := 0
+	partyCount := 0
+	for _, a := range as {
+		if a.LatencyMs > 50 {
+			t.Fatalf("high-ping solo %s leaked into match", a.PlayerID)
+		}
+		if a.PartyID != partyID {
+			continue
+		}
+		if partyTeam == 0 {
+			partyTeam = a.Team
+		}
+		if a.Team != partyTeam {
+			t.Fatalf("party split across teams")
+		}
+		partyCount++
+	}
+	if partyCount != 3 {
+		t.Fatalf("party members assigned %d, want 3", partyCount)
 	}
 }
 

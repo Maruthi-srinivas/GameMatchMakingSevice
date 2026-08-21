@@ -14,9 +14,10 @@ const (
 )
 
 type Member struct {
-	PlayerID uuid.UUID
-	Username string
-	Rating   int
+	PlayerID  uuid.UUID
+	Username  string
+	Rating    int
+	LatencyMs int
 }
 
 type Party struct {

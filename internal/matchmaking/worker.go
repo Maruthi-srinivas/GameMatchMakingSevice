@@ -37,6 +37,10 @@ func NewWorker(q *queue.Store, matches *repository.MatchRepo, parties *repositor
 	if every <= 0 {
 		every = 5000
 	}
+	latencyEvery := cfg.LatencyExpandEvery.Milliseconds()
+	if latencyEvery <= 0 {
+		latencyEvery = 5000
+	}
 	return &Worker{
 		queue:   q,
 		matches: matches,
@@ -46,10 +50,15 @@ func NewWorker(q *queue.Store, matches *repository.MatchRepo, parties *repositor
 		window:  window,
 		tick:    cfg.WorkerTick,
 		mmr: MMRConfig{
-			BaseRange:     cfg.MMRBaseRange,
-			ExpandEveryMs: every,
-			ExpandBy:      cfg.MMRExpandBy,
-			MaxRange:      cfg.MMRMaxRange,
+			BaseRange:            cfg.MMRBaseRange,
+			ExpandEveryMs:        every,
+			ExpandBy:             cfg.MMRExpandBy,
+			MaxRange:             cfg.MMRMaxRange,
+			LatencyBase:          cfg.LatencyBaseRange,
+			LatencyExpandEveryMs: latencyEvery,
+			LatencyExpandBy:      cfg.LatencyExpandBy,
+			LatencyMax:           cfg.LatencyMaxRange,
+			LatencyWeight:        cfg.LatencyWeight,
 		},
 		log: log,
 	}
@@ -131,13 +140,15 @@ func (w *Worker) processQueue(ctx context.Context, mode, region string) error {
 	}
 
 	m := match.Match{
-		ID:           matchID,
-		GameMode:     mode,
-		Region:       region,
-		Status:       match.StatusMatched,
-		QualityScore: quality.Score,
-		RatingSpread: quality.RatingSpread,
-		TeamDelta:    quality.TeamDelta,
+		ID:            matchID,
+		GameMode:      mode,
+		Region:        region,
+		Status:        match.StatusMatched,
+		QualityScore:  quality.Score,
+		RatingSpread:  quality.RatingSpread,
+		TeamDelta:     quality.TeamDelta,
+		AvgLatencyMs:  quality.AvgLatency,
+		LatencySpread: quality.LatencySpread,
 	}
 	players := make([]repository.NewMatchPlayer, 0, len(assignments))
 	for _, a := range assignments {
@@ -171,6 +182,8 @@ func (w *Worker) processQueue(ctx context.Context, mode, region string) error {
 		"region", region,
 		"players", len(ids),
 		"quality", quality.Score,
+		"avg_latency_ms", quality.AvgLatency,
+		"latency_spread", quality.LatencySpread,
 	)
 	return nil
 }
@@ -224,11 +237,14 @@ func (w *Worker) publishMatchFound(ctx context.Context, m match.Match) {
 		})
 	}
 	_ = w.bus.Publish(ctx, notification.Event{
-		Type:      notification.TypeMatchFound,
-		MatchID:   m.ID.String(),
-		GameMode:  m.GameMode,
-		Region:    m.Region,
-		PlayerIDs: ids,
+		Type:          notification.TypeMatchFound,
+		MatchID:       m.ID.String(),
+		GameMode:      m.GameMode,
+		Region:        m.Region,
+		PlayerIDs:     ids,
+		AvgLatencyMs:  m.AvgLatencyMs,
+		LatencySpread: m.LatencySpread,
+		QualityScore:  m.QualityScore,
 		Teams: []notification.Team{
 			{Team: 1, Players: teams[1]},
 			{Team: 2, Players: teams[2]},

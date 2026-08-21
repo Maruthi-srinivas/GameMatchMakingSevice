@@ -10,7 +10,7 @@
   <header class="topbar">
     <div class="brand">
       <h1>Matchmaking Test Console</h1>
-      <p>V4 harness: join / leave / WS events / MMR / parties</p>
+      <p>V5 harness: join / leave / WS events / MMR / parties / ping + regions</p>
     </div>
     <div class="topbar-controls">
       <div class="health" id="health">
@@ -48,6 +48,7 @@
         <button type="button" class="primary" id="btn-join">Join selected</button>
         <button type="button" id="btn-leave">Leave selected</button>
         <button type="button" class="accent" id="btn-queue-10">Queue first 10</button>
+        <button type="button" class="accent" id="btn-demo-ping">Demo: mixed ping</button>
         <button type="button" id="btn-refresh">Refresh now</button>
       </div>
       <table id="roster">
@@ -55,6 +56,8 @@
           <tr>
             <th></th>
             <th>Player</th>
+            <th>Region</th>
+            <th>Ping</th>
             <th>Rating</th>
             <th>Status</th>
             <th>Queue</th>
@@ -106,7 +109,7 @@
 
       <section class="panel">
         <h2>Match board</h2>
-        <p class="hint" id="match-meta">Queue 10 players to form a 5v5. Mixed ratings wait until the MMR window expands.</p>
+        <p class="hint" id="match-meta">Queue 10 players to form a 5v5. Mixed ratings or ping wait until their windows expand. NA and EU never mix.</p>
         <div class="teams" id="teams">
           <div class="team">
             <h3>Team 1</h3>

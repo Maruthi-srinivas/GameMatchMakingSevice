@@ -1,8 +1,8 @@
-# Game Matchmaking Service (V4)
+# Game Matchmaking Service (V5)
 
 Docker-first 5v5 matchmaking backend. The host only needs **Docker Desktop** (or Docker Engine + Compose). Do not install Go, Redis, or PostgreSQL locally.
 
-V4 adds REST join/leave/status, a worker that matches **10 players into two teams of 5**, Redis queues, Postgres persistence, **WebSocket events**, **expanding MMR windows**, and **party matchmaking**. There is no game-server simulator yet.
+V5 adds REST join/leave/status, a worker that matches **10 players into two teams of 5**, Redis queues, Postgres persistence, **WebSocket events**, **expanding MMR windows**, **party matchmaking**, and **ping-aware regional queues**. There is no game-server simulator yet.
 
 ## Quick start
 
@@ -42,11 +42,12 @@ docker compose up --build
 Open [http://localhost:3000](http://localhost:3000). Then:
 
 1. Confirm **API ok** and **WS 20/20**.
-2. Click **Queue first 10**. Watch `QUEUE_JOINED` / `MATCH_FOUND` in the log. The match board should fill from the WebSocket event (poll is a fallback). Quality score and team averages appear on the board.
+2. Click **Queue first 10**. Watch `QUEUE_JOINED` / `MATCH_FOUND` in the log. The match board should fill from the WebSocket event (poll is a fallback). Quality score, team averages, and ping stats appear on the board.
 3. Click `player11`, **Join selected** — stays `QUEUED`. **Leave selected** returns `IDLE`.
-4. **MMR:** queue all 20. The lower-rated band should match first; 800-vs-1940 should not form immediately.
-5. **Parties:** click **Demo: party of 3 + 7 solos**. `player01`–`player03` must land on the same team. Leader **Leave selected** dequeues the whole party.
-6. Error cases: re-join a `MATCHED` player → **409**. Unknown UUID → **404**. Empty mode/region → **400**.
+4. **Ping:** click **Demo: mixed ping**. Five low-ping NA players and five high-ping NA players with overlapping ratings stay `QUEUED` until the ping window expands.
+5. **Regions:** click an EU player (`player16`–`player20`) to set the region field to `eu`. NA and EU never share a match.
+6. **Parties:** click **Demo: party of 3 + 7 solos**. `player01`–`player03` must land on the same team. Leader **Leave selected** dequeues the whole party.
+7. Error cases: re-join a `MATCHED` player → **409**. Unknown UUID → **404**. Empty mode/region → **400**.
 
 Rebuild only the UI after static file changes: `docker compose up --build frontend`.
 
@@ -54,28 +55,30 @@ Rebuild only the UI after static file changes: `docker compose up --build fronte
 
 Migrations insert 20 demo players in region `na`. Use these UUIDs as `player_id`:
 
-| Username | UUID | Rating |
-|---|---|---|
-| player01 | `00000000-0000-4000-8000-000000000001` | 800 |
-| player02 | `00000000-0000-4000-8000-000000000002` | 860 |
-| player03 | `00000000-0000-4000-8000-000000000003` | 920 |
-| player04 | `00000000-0000-4000-8000-000000000004` | 980 |
-| player05 | `00000000-0000-4000-8000-000000000005` | 1040 |
-| player06 | `00000000-0000-4000-8000-000000000006` | 1100 |
-| player07 | `00000000-0000-4000-8000-000000000007` | 1160 |
-| player08 | `00000000-0000-4000-8000-000000000008` | 1220 |
-| player09 | `00000000-0000-4000-8000-000000000009` | 1280 |
-| player10 | `00000000-0000-4000-8000-000000000010` | 1340 |
-| player11 | `00000000-0000-4000-8000-000000000011` | 1400 |
-| player12 | `00000000-0000-4000-8000-000000000012` | 1460 |
-| player13 | `00000000-0000-4000-8000-000000000013` | 1520 |
-| player14 | `00000000-0000-4000-8000-000000000014` | 1580 |
-| player15 | `00000000-0000-4000-8000-000000000015` | 1640 |
-| player16 | `00000000-0000-4000-8000-000000000016` | 1700 |
-| player17 | `00000000-0000-4000-8000-000000000017` | 1760 |
-| player18 | `00000000-0000-4000-8000-000000000018` | 1820 |
-| player19 | `00000000-0000-4000-8000-000000000019` | 1880 |
-| player20 | `00000000-0000-4000-8000-000000000020` | 1940 |
+| Username | UUID | Rating | Region | Ping |
+|---|---|---|---|---|
+| player01 | `00000000-0000-4000-8000-000000000001` | 800 | na | 25ms |
+| player02 | `00000000-0000-4000-8000-000000000002` | 860 | na | 27ms |
+| player03 | `00000000-0000-4000-8000-000000000003` | 920 | na | 29ms |
+| player04 | `00000000-0000-4000-8000-000000000004` | 980 | na | 31ms |
+| player05 | `00000000-0000-4000-8000-000000000005` | 1040 | na | 33ms |
+| player06 | `00000000-0000-4000-8000-000000000006` | 1100 | na | 35ms |
+| player07 | `00000000-0000-4000-8000-000000000007` | 1160 | na | 37ms |
+| player08 | `00000000-0000-4000-8000-000000000008` | 1220 | na | 39ms |
+| player09 | `00000000-0000-4000-8000-000000000009` | 1280 | na | 41ms |
+| player10 | `00000000-0000-4000-8000-000000000010` | 1340 | na | 43ms |
+| player11 | `00000000-0000-4000-8000-000000000011` | 800 | na | 150ms |
+| player12 | `00000000-0000-4000-8000-000000000012` | 860 | na | 157ms |
+| player13 | `00000000-0000-4000-8000-000000000013` | 920 | na | 164ms |
+| player14 | `00000000-0000-4000-8000-000000000014` | 980 | na | 171ms |
+| player15 | `00000000-0000-4000-8000-000000000015` | 1040 | na | 178ms |
+| player16 | `00000000-0000-4000-8000-000000000016` | 800 | eu | 30ms |
+| player17 | `00000000-0000-4000-8000-000000000017` | 860 | eu | 35ms |
+| player18 | `00000000-0000-4000-8000-000000000018` | 920 | eu | 40ms |
+| player19 | `00000000-0000-4000-8000-000000000019` | 980 | eu | 45ms |
+| player20 | `00000000-0000-4000-8000-000000000020` | 1040 | eu | 50ms |
+
+The worker watches `QUEUES=ranked_5v5:na,ranked_5v5:eu`. Ping comes from `players.latency_ms` (not the join body). NA and EU never mix.
 
 ## API
 
@@ -88,8 +91,8 @@ Full request/response examples: [docs/api.md](docs/api.md).
 | `POST` | `/matchmaking/leave` | Body: `player_id`. Leader leave dequeues the party |
 | `GET` | `/matchmaking/status?player_id=` | `IDLE`, `QUEUED`, or `MATCHED` |
 | `GET` | `/ws/matchmaking?player_id=` | WebSocket: `QUEUE_JOINED`, `QUEUE_UPDATED`, `MATCH_FOUND` |
-| `GET` | `/players/{playerId}` | Seed player profile |
-| `GET` | `/matches/{matchId}` | Two teams of 5, quality score |
+| `GET` | `/players/{playerId}` | Seed player profile (includes `latency_ms`) |
+| `GET` | `/matches/{matchId}` | Two teams of 5, quality score, ping stats |
 | `POST` | `/parties` | Body: `leader_id` |
 | `GET` | `/parties/{partyId}` | Party + members |
 | `POST` | `/parties/{partyId}/members` | Body: `player_id` |
@@ -167,7 +170,7 @@ docker compose --profile test run --rm test
 
 - `cmd/api` — REST + WebSocket server
 - `cmd/worker` — match loop
-- `internal/matchmaking` — join/leave/status, expanding MMR, party packing, snake-draft teams
+- `internal/matchmaking` — join/leave/status, expanding MMR + ping windows, party packing, snake-draft teams
 - `internal/notification` — WebSocket hub + Redis pub/sub events
 - `internal/party` — party domain
 - `internal/queue` — Redis queue, Lua join/leave/claim

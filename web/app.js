@@ -2,14 +2,28 @@ const POLL_MS = 1000;
 const HEALTH_MS = 4000;
 const LOG_LIMIT = 60;
 
-const SEED_PLAYERS = Array.from({ length: 20 }, (_, i) => {
-  const n = i + 1;
-  return {
-    id: `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
-    username: `player${String(n).padStart(2, "0")}`,
-    rating: 800 + i * 60,
-  };
-});
+const SEED_PLAYERS = [
+  { id: "00000000-0000-4000-8000-000000000001", username: "player01", rating: 800,  region: "na", latency_ms: 25 },
+  { id: "00000000-0000-4000-8000-000000000002", username: "player02", rating: 860,  region: "na", latency_ms: 27 },
+  { id: "00000000-0000-4000-8000-000000000003", username: "player03", rating: 920,  region: "na", latency_ms: 29 },
+  { id: "00000000-0000-4000-8000-000000000004", username: "player04", rating: 980,  region: "na", latency_ms: 31 },
+  { id: "00000000-0000-4000-8000-000000000005", username: "player05", rating: 1040, region: "na", latency_ms: 33 },
+  { id: "00000000-0000-4000-8000-000000000006", username: "player06", rating: 1100, region: "na", latency_ms: 35 },
+  { id: "00000000-0000-4000-8000-000000000007", username: "player07", rating: 1160, region: "na", latency_ms: 37 },
+  { id: "00000000-0000-4000-8000-000000000008", username: "player08", rating: 1220, region: "na", latency_ms: 39 },
+  { id: "00000000-0000-4000-8000-000000000009", username: "player09", rating: 1280, region: "na", latency_ms: 41 },
+  { id: "00000000-0000-4000-8000-000000000010", username: "player10", rating: 1340, region: "na", latency_ms: 43 },
+  { id: "00000000-0000-4000-8000-000000000011", username: "player11", rating: 800,  region: "na", latency_ms: 150 },
+  { id: "00000000-0000-4000-8000-000000000012", username: "player12", rating: 860,  region: "na", latency_ms: 157 },
+  { id: "00000000-0000-4000-8000-000000000013", username: "player13", rating: 920,  region: "na", latency_ms: 164 },
+  { id: "00000000-0000-4000-8000-000000000014", username: "player14", rating: 980,  region: "na", latency_ms: 171 },
+  { id: "00000000-0000-4000-8000-000000000015", username: "player15", rating: 1040, region: "na", latency_ms: 178 },
+  { id: "00000000-0000-4000-8000-000000000016", username: "player16", rating: 800,  region: "eu", latency_ms: 30 },
+  { id: "00000000-0000-4000-8000-000000000017", username: "player17", rating: 860,  region: "eu", latency_ms: 35 },
+  { id: "00000000-0000-4000-8000-000000000018", username: "player18", rating: 920,  region: "eu", latency_ms: 40 },
+  { id: "00000000-0000-4000-8000-000000000019", username: "player19", rating: 980,  region: "eu", latency_ms: 45 },
+  { id: "00000000-0000-4000-8000-000000000020", username: "player20", rating: 1040, region: "eu", latency_ms: 50 },
+];
 
 const state = {
   selected: new Set(),
@@ -94,6 +108,8 @@ function renderRoster() {
       <tr data-id="${player.id}" class="${selected}">
         <td><input type="checkbox" ${checked} data-select="${player.id}"></td>
         <td>${player.username}</td>
+        <td>${player.region}</td>
+        <td>${player.latency_ms}ms</td>
         <td>${player.rating}</td>
         <td><span class="badge ${badgeClass}">${status}</span></td>
         <td>${queue}</td>
@@ -124,6 +140,9 @@ function renderMatch(match) {
     `${match.id} · ${match.game_mode}:${match.region} · ${match.status}` +
     (match.quality_score !== undefined
       ? ` · quality ${match.quality_score} · spread ${match.rating_spread} · team Δ ${match.team_delta}`
+      : "") +
+    (match.avg_latency_ms !== undefined
+      ? ` · ping avg ${match.avg_latency_ms}ms · ping Δ ${match.latency_spread}`
       : "");
   $("match-lookup").value = match.id;
   for (const team of match.teams) {
@@ -229,6 +248,10 @@ function bindEvents() {
     state.selected.clear();
     state.selected.add(id);
     $("player-lookup").value = id;
+    const seed = SEED_PLAYERS.find((p) => p.id === id);
+    if (seed?.region) {
+      $("region").value = seed.region;
+    }
     if (state.statuses[id]?.match_id) {
       $("match-lookup").value = state.statuses[id].match_id;
     }
@@ -246,7 +269,20 @@ function bindEvents() {
   $("btn-join").onclick = () => joinPlayers(selectedIds());
   $("btn-leave").onclick = () => leavePlayers(selectedIds());
   $("btn-queue-10").onclick = () => {
+    $("region").value = "na";
     const ids = SEED_PLAYERS.slice(0, 10).map((p) => p.id);
+    state.selected = new Set(ids);
+    renderRoster();
+    joinPlayers(ids).then(() => {
+      state.selected.clear();
+      renderRoster();
+    });
+  };
+  $("btn-demo-ping").onclick = () => {
+    $("region").value = "na";
+    const low = SEED_PLAYERS.slice(0, 5).map((p) => p.id);
+    const high = SEED_PLAYERS.slice(10, 15).map((p) => p.id);
+    const ids = low.concat(high);
     state.selected = new Set(ids);
     renderRoster();
     joinPlayers(ids).then(() => {
@@ -325,6 +361,7 @@ function bindEvents() {
     }
   };
   $("btn-demo-party").onclick = async () => {
+    $("region").value = "na";
     const leader = SEED_PLAYERS[0].id;
     const members = SEED_PLAYERS.slice(1, 3).map((p) => p.id);
     const solos = SEED_PLAYERS.slice(3, 10).map((p) => p.id);
@@ -390,6 +427,9 @@ function connectSocket(playerId) {
           game_mode: data.game_mode,
           region: data.region,
           status: "MATCHED",
+          quality_score: data.quality_score,
+          avg_latency_ms: data.avg_latency_ms,
+          latency_spread: data.latency_spread,
           teams: data.teams,
         });
       }

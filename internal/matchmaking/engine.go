@@ -15,19 +15,29 @@ const MaxPartySize = 5
 var snakeOrder = []int{1, 2, 2, 1, 1, 2, 2, 1, 1, 2}
 
 type MMRConfig struct {
-	BaseRange     int
-	ExpandEveryMs int64
-	ExpandBy      int
-	MaxRange      int
-	NowMs         int64
+	BaseRange            int
+	ExpandEveryMs        int64
+	ExpandBy             int
+	MaxRange             int
+	NowMs                int64
+	LatencyBase          int
+	LatencyExpandEveryMs int64
+	LatencyExpandBy      int
+	LatencyMax           int
+	LatencyWeight        int
 }
 
 func DefaultMMR() MMRConfig {
 	return MMRConfig{
-		BaseRange:     300,
-		ExpandEveryMs: 5000,
-		ExpandBy:      50,
-		MaxRange:      2000,
+		BaseRange:            300,
+		ExpandEveryMs:        5000,
+		ExpandBy:             50,
+		MaxRange:             2000,
+		LatencyBase:          50,
+		LatencyExpandEveryMs: 5000,
+		LatencyExpandBy:      50,
+		LatencyMax:           400,
+		LatencyWeight:        2,
 	}
 }
 
@@ -66,19 +76,58 @@ func RatingWindow(waitMs int64, cfg MMRConfig) int {
 	return win
 }
 
+func LatencyWindow(waitMs int64, cfg MMRConfig) int {
+	if waitMs < 0 {
+		waitMs = 0
+	}
+	base := cfg.LatencyBase
+	if base <= 0 {
+		base = 50
+	}
+	maxRange := cfg.LatencyMax
+	if maxRange <= 0 {
+		maxRange = 400
+	}
+	expandEvery := cfg.LatencyExpandEveryMs
+	if expandEvery <= 0 {
+		expandEvery = 5000
+	}
+	expandBy := cfg.LatencyExpandBy
+	if expandBy <= 0 {
+		expandBy = 50
+	}
+	steps := waitMs / expandEvery
+	win := base + int(steps)*expandBy
+	if win > maxRange {
+		return maxRange
+	}
+	return win
+}
+
+func matchCost(ratingDiff, latencyDiff int, cfg MMRConfig) int {
+	w := cfg.LatencyWeight
+	if w <= 0 {
+		w = 2
+	}
+	return abs(ratingDiff) + w*abs(latencyDiff)
+}
+
 type Assignment struct {
-	PlayerID uuid.UUID
-	Rating   int
-	Team     int
-	PartyID  uuid.UUID
+	PlayerID  uuid.UUID
+	Rating    int
+	LatencyMs int
+	Team      int
+	PartyID   uuid.UUID
 }
 
 type Quality struct {
-	Score        int
-	RatingSpread int
-	TeamDelta    int
-	Team1Avg     int
-	Team2Avg     int
+	Score         int
+	RatingSpread  int
+	TeamDelta     int
+	Team1Avg      int
+	Team2Avg      int
+	AvgLatency    int
+	LatencySpread int
 }
 
 type Unit struct {
@@ -86,6 +135,7 @@ type Unit struct {
 	Members    []queue.Candidate
 	Size       int
 	AvgRating  int
+	AvgLatency int
 	JoinedAtMs int64
 }
 
@@ -104,9 +154,10 @@ func SelectPlayers(cands []queue.Candidate, n int, cfg MMRConfig) []queue.Candid
 
 	for _, seed := range seeds {
 		win := RatingWindow(now-seed.JoinedAtMs, cfg)
+		latWin := LatencyWindow(now-seed.JoinedAtMs, cfg)
 		var eligible []queue.Candidate
 		for _, c := range cands {
-			if abs(c.Rating-seed.Rating) <= win {
+			if abs(c.Rating-seed.Rating) <= win && abs(c.LatencyMs-seed.LatencyMs) <= latWin {
 				eligible = append(eligible, c)
 			}
 		}
@@ -114,6 +165,11 @@ func SelectPlayers(cands []queue.Candidate, n int, cfg MMRConfig) []queue.Candid
 			continue
 		}
 		sort.SliceStable(eligible, func(i, j int) bool {
+			ci := matchCost(eligible[i].Rating-seed.Rating, eligible[i].LatencyMs-seed.LatencyMs, cfg)
+			cj := matchCost(eligible[j].Rating-seed.Rating, eligible[j].LatencyMs-seed.LatencyMs, cfg)
+			if ci != cj {
+				return ci < cj
+			}
 			di := abs(eligible[i].Rating - seed.Rating)
 			dj := abs(eligible[j].Rating - seed.Rating)
 			if di != dj {
@@ -158,22 +214,27 @@ func GroupUnits(cands []queue.Candidate) []Unit {
 
 func makeUnit(partyID uuid.UUID, members []queue.Candidate) Unit {
 	sum := 0
+	latSum := 0
 	joined := int64(0)
 	for i, m := range members {
 		sum += m.Rating
+		latSum += m.LatencyMs
 		if i == 0 || m.JoinedAtMs < joined {
 			joined = m.JoinedAtMs
 		}
 	}
 	avg := 0
+	avgLat := 0
 	if len(members) > 0 {
 		avg = sum / len(members)
+		avgLat = latSum / len(members)
 	}
 	return Unit{
 		PartyID:    partyID,
 		Members:    members,
 		Size:       len(members),
 		AvgRating:  avg,
+		AvgLatency: avgLat,
 		JoinedAtMs: joined,
 	}
 }
@@ -207,13 +268,14 @@ func SelectUnits(units []Unit, n int, cfg MMRConfig) []Unit {
 
 	for _, seed := range seeds {
 		win := RatingWindow(now-seed.JoinedAtMs, cfg)
+		latWin := LatencyWindow(now-seed.JoinedAtMs, cfg)
 		var eligible []Unit
 		for _, u := range usable {
-			if abs(u.AvgRating-seed.AvgRating) <= win {
+			if abs(u.AvgRating-seed.AvgRating) <= win && abs(u.AvgLatency-seed.AvgLatency) <= latWin {
 				eligible = append(eligible, u)
 			}
 		}
-		packed := packUnits(eligible, seed, n)
+		packed := packUnits(eligible, seed, n, cfg)
 		if len(packed) > 0 {
 			return packed
 		}
@@ -221,7 +283,7 @@ func SelectUnits(units []Unit, n int, cfg MMRConfig) []Unit {
 	return nil
 }
 
-func packUnits(eligible []Unit, seed Unit, target int) []Unit {
+func packUnits(eligible []Unit, seed Unit, target int, cfg MMRConfig) []Unit {
 	if seed.Size > target {
 		return nil
 	}
@@ -233,6 +295,11 @@ func packUnits(eligible []Unit, seed Unit, target int) []Unit {
 		others = append(others, u)
 	}
 	sort.SliceStable(others, func(i, j int) bool {
+		ci := matchCost(others[i].AvgRating-seed.AvgRating, others[i].AvgLatency-seed.AvgLatency, cfg)
+		cj := matchCost(others[j].AvgRating-seed.AvgRating, others[j].AvgLatency-seed.AvgLatency, cfg)
+		if ci != cj {
+			return ci < cj
+		}
 		if others[i].JoinedAtMs != others[j].JoinedAtMs {
 			return others[i].JoinedAtMs < others[j].JoinedAtMs
 		}
@@ -317,10 +384,11 @@ func SnakeTeams(cands []queue.Candidate) []Assignment {
 			team = 2
 		}
 		out = append(out, Assignment{
-			PlayerID: c.PlayerID,
-			Rating:   c.Rating,
-			Team:     team,
-			PartyID:  c.PartyID,
+			PlayerID:  c.PlayerID,
+			Rating:    c.Rating,
+			LatencyMs: c.LatencyMs,
+			Team:      team,
+			PartyID:   c.PartyID,
 		})
 	}
 	return out
@@ -345,10 +413,11 @@ func AssignPartyTeams(units []Unit) []Assignment {
 		team := pickTeam(u.Size, count, sum)
 		for _, m := range u.Members {
 			out = append(out, Assignment{
-				PlayerID: m.PlayerID,
-				Rating:   m.Rating,
-				Team:     team,
-				PartyID:  u.PartyID,
+				PlayerID:  m.PlayerID,
+				Rating:    m.Rating,
+				LatencyMs: m.LatencyMs,
+				Team:      team,
+				PartyID:   u.PartyID,
 			})
 			count[team]++
 			sum[team] += m.Rating
@@ -386,7 +455,9 @@ func ComputeQuality(as []Assignment) Quality {
 		return Quality{}
 	}
 	minR, maxR := as[0].Rating, as[0].Rating
+	minL, maxL := as[0].LatencyMs, as[0].LatencyMs
 	sum1, sum2, n1, n2 := 0, 0, 0, 0
+	latSum := 0
 	for _, a := range as {
 		if a.Rating < minR {
 			minR = a.Rating
@@ -394,6 +465,13 @@ func ComputeQuality(as []Assignment) Quality {
 		if a.Rating > maxR {
 			maxR = a.Rating
 		}
+		if a.LatencyMs < minL {
+			minL = a.LatencyMs
+		}
+		if a.LatencyMs > maxL {
+			maxL = a.LatencyMs
+		}
+		latSum += a.LatencyMs
 		if a.Team == 1 {
 			sum1 += a.Rating
 			n1++
@@ -403,6 +481,7 @@ func ComputeQuality(as []Assignment) Quality {
 		}
 	}
 	spread := maxR - minR
+	latSpread := maxL - minL
 	avg1, avg2 := 0, 0
 	if n1 > 0 {
 		avg1 = sum1 / n1
@@ -411,16 +490,18 @@ func ComputeQuality(as []Assignment) Quality {
 		avg2 = sum2 / n2
 	}
 	delta := abs(avg1 - avg2)
-	score := 1000 - spread - 2*delta
+	score := 1000 - spread - 2*delta - latSpread
 	if score < 0 {
 		score = 0
 	}
 	return Quality{
-		Score:        score,
-		RatingSpread: spread,
-		TeamDelta:    delta,
-		Team1Avg:     avg1,
-		Team2Avg:     avg2,
+		Score:         score,
+		RatingSpread:  spread,
+		TeamDelta:     delta,
+		Team1Avg:      avg1,
+		Team2Avg:      avg2,
+		AvgLatency:    latSum / len(as),
+		LatencySpread: latSpread,
 	}
 }
 

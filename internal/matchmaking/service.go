@@ -71,7 +71,7 @@ func (s *Service) Join(ctx context.Context, playerID uuid.UUID, mode, region str
 		return Status{}, ErrMemberCannotJoin
 	}
 
-	members := []queue.JoinMember{{PlayerID: p.ID, Rating: p.Rating}}
+	members := []queue.JoinMember{{PlayerID: p.ID, Rating: p.Rating, LatencyMs: p.LatencyMs}}
 	partyID := uuid.Nil
 	if inParty {
 		if active.Size() > MaxPartySize {
@@ -79,7 +79,7 @@ func (s *Service) Join(ctx context.Context, playerID uuid.UUID, mode, region str
 		}
 		members = members[:0]
 		for _, m := range active.Members {
-			members = append(members, queue.JoinMember{PlayerID: m.PlayerID, Rating: m.Rating})
+			members = append(members, queue.JoinMember{PlayerID: m.PlayerID, Rating: m.Rating, LatencyMs: m.LatencyMs})
 		}
 		partyID = active.ID
 	}

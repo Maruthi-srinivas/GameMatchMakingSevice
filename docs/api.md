@@ -1,4 +1,4 @@
-# BEMATCHSERVICE V4 API
+# BEMATCHSERVICE V5 API
 
 Base URL: `http://localhost:8080`  
 Content-Type: `application/json`  
@@ -62,6 +62,8 @@ Enqueue a player. Idempotent if already queued for the same `game_mode` + `regio
 
 - 404 if player does not exist
 - 409 if already `QUEUED` for a different mode/region, or already `MATCHED`
+- Ping is **not** in the join body. The worker uses `players.latency_ms`.
+- Region in the body selects the queue (`queue:{mode}:{region}`). NA and EU never mix.
 
 ---
 
@@ -150,6 +152,7 @@ Seed player profile.
   "username": "player01",
   "rating": 800,
   "region": "na",
+  "latency_ms": 25,
   "created_at": "2026-08-19T14:11:41.68451Z"
 }
 ```
@@ -176,6 +179,8 @@ Match after the worker claims 10 players (two teams of 5).
   "quality_score": 460,
   "rating_spread": 540,
   "team_delta": 0,
+  "avg_latency_ms": 34,
+  "latency_spread": 18,
   "teams": [
     {
       "team": 1,
@@ -219,7 +224,7 @@ Events:
 { "type": "MATCH_FOUND", "match_id": "...", "player_ids": ["..."], "game_mode": "ranked_5v5", "region": "na", "teams": [] }
 ```
 
-`SERVER_READY` is not in V4.
+`SERVER_READY` is not in V5. Kafka / Redis Streams are not used.
 
 ---
 
@@ -245,7 +250,7 @@ Response:
   "leader_id": "...",
   "status": "OPEN",
   "members": [
-    { "player_id": "...", "username": "player01", "rating": 800, "leader": true }
+    { "player_id": "...", "username": "player01", "rating": 800, "latency_ms": 25, "leader": true }
   ]
 }
 ```
@@ -261,7 +266,7 @@ Response:
 | 3 | POST | `/matchmaking/leave` | Leave queue (leader leaves party) |
 | 4 | GET | `/matchmaking/status` | Poll state |
 | 5 | GET | `/players/{playerId}` | Player profile |
-| 6 | GET | `/matches/{matchId}` | Match + teams + quality |
+| 6 | GET | `/matches/{matchId}` | Match + teams + quality + ping |
 | 7 | GET | `/ws/matchmaking` | Queue/match events |
 | 8 | POST | `/parties` | Create party |
 | 9 | GET | `/parties/{partyId}` | Party details |
@@ -269,4 +274,4 @@ Response:
 | 11 | DELETE | `/parties/{partyId}/members/{playerId}` | Remove member |
 | 12 | POST | `/parties/{partyId}/disband` | Disband party |
 
-Not in V4: accept, cancel, complete, game-server allocate, `SERVER_READY`.
+Not in V5: accept, cancel, complete, game-server allocate, `SERVER_READY`, Kafka.

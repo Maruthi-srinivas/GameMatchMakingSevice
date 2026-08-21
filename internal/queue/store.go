@@ -12,7 +12,7 @@ import (
 )
 
 var (
-	ErrConflict   = errors.New("player is not available for this operation")
+	ErrConflict    = errors.New("player is not available for this operation")
 	ErrClaimFailed = errors.New("failed to claim players")
 )
 
@@ -20,12 +20,12 @@ type Store struct {
 	rdb *redis.Client
 	ttl time.Duration
 
-	join     *redis.Script
-	joinMany *redis.Script
-	leave    *redis.Script
+	join      *redis.Script
+	joinMany  *redis.Script
+	leave     *redis.Script
 	leaveMany *redis.Script
-	claim    *redis.Script
-	requeue  *redis.Script
+	claim     *redis.Script
+	requeue   *redis.Script
 }
 
 type State struct {
@@ -40,6 +40,7 @@ type State struct {
 type Candidate struct {
 	PlayerID   uuid.UUID
 	Rating     int
+	LatencyMs  int
 	JoinedAtMs int64
 	Mode       string
 	Region     string
@@ -48,14 +49,14 @@ type Candidate struct {
 
 func New(rdb *redis.Client, ttl time.Duration) *Store {
 	return &Store{
-		rdb:      rdb,
-		ttl:      ttl,
-		join:     redis.NewScript(joinLua),
-		joinMany: redis.NewScript(joinManyLua),
-		leave:    redis.NewScript(leaveLua),
+		rdb:       rdb,
+		ttl:       ttl,
+		join:      redis.NewScript(joinLua),
+		joinMany:  redis.NewScript(joinManyLua),
+		leave:     redis.NewScript(leaveLua),
 		leaveMany: redis.NewScript(leaveManyLua),
-		claim:    redis.NewScript(claimLua),
-		requeue:  redis.NewScript(requeueLua),
+		claim:     redis.NewScript(claimLua),
+		requeue:   redis.NewScript(requeueLua),
 	}
 }
 
@@ -79,13 +80,14 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.rdb.Ping(ctx).Err()
 }
 
-func (s *Store) Join(ctx context.Context, playerID uuid.UUID, mode, region string, rating int) (status string, idempotent bool, err error) {
-	return s.JoinParty(ctx, []JoinMember{{PlayerID: playerID, Rating: rating}}, mode, region, uuid.Nil)
+func (s *Store) Join(ctx context.Context, playerID uuid.UUID, mode, region string, rating, latencyMs int) (status string, idempotent bool, err error) {
+	return s.JoinParty(ctx, []JoinMember{{PlayerID: playerID, Rating: rating, LatencyMs: latencyMs}}, mode, region, uuid.Nil)
 }
 
 type JoinMember struct {
-	PlayerID uuid.UUID
-	Rating   int
+	PlayerID  uuid.UUID
+	Rating    int
+	LatencyMs int
 }
 
 func (s *Store) JoinParty(ctx context.Context, members []JoinMember, mode, region string, partyID uuid.UUID) (status string, idempotent bool, err error) {
@@ -104,7 +106,7 @@ func (s *Store) JoinParty(ctx context.Context, members []JoinMember, mode, regio
 			stateKey(m.PlayerID),
 			QueueKey(mode, region),
 			entryKey(m.PlayerID),
-		}, m.PlayerID.String(), mode, region, strconv.Itoa(m.Rating), strconv.FormatInt(joinedAt, 10), int(s.ttl.Seconds()), partyStr).Text()
+		}, m.PlayerID.String(), mode, region, strconv.Itoa(m.Rating), strconv.FormatInt(joinedAt, 10), int(s.ttl.Seconds()), partyStr, strconv.Itoa(m.LatencyMs)).Text()
 		if err != nil {
 			return "", false, fmt.Errorf("join script: %w", err)
 		}
@@ -113,7 +115,7 @@ func (s *Store) JoinParty(ctx context.Context, members []JoinMember, mode, regio
 
 	args := []any{int(s.ttl.Seconds()), mode, region, strconv.FormatInt(joinedAt, 10), partyStr, len(members)}
 	for _, m := range members {
-		args = append(args, m.PlayerID.String(), strconv.Itoa(m.Rating))
+		args = append(args, m.PlayerID.String(), strconv.Itoa(m.Rating), strconv.Itoa(m.LatencyMs))
 	}
 	res, err := s.joinMany.Run(ctx, s.rdb, []string{}, args...).Text()
 	if err != nil {
@@ -247,6 +249,7 @@ func (s *Store) Candidates(ctx context.Context, mode, region string, window int)
 			continue
 		}
 		rating, _ := strconv.Atoi(entry["rating"])
+		latency, _ := strconv.Atoi(entry["latency"])
 		joined, _ := strconv.ParseInt(entry["joined_at"], 10, 64)
 		if joined == 0 {
 			joined = int64(z.Score)
@@ -262,6 +265,7 @@ func (s *Store) Candidates(ctx context.Context, mode, region string, window int)
 		out = append(out, Candidate{
 			PlayerID:   pid,
 			Rating:     rating,
+			LatencyMs:  latency,
 			JoinedAtMs: joined,
 			Mode:       entryMode,
 			Region:     entryRegion,
@@ -291,10 +295,10 @@ func (s *Store) Requeue(ctx context.Context, cands []Candidate) error {
 	if len(cands) == 0 {
 		return nil
 	}
-	args := make([]any, 0, 1+len(cands)*6)
+	args := make([]any, 0, 1+len(cands)*7)
 	args = append(args, int(s.ttl.Seconds()))
 	for _, c := range cands {
-		args = append(args, c.PlayerID.String(), c.Mode, c.Region, strconv.Itoa(c.Rating), strconv.FormatInt(c.JoinedAtMs, 10), partyIDString(c.PartyID))
+		args = append(args, c.PlayerID.String(), c.Mode, c.Region, strconv.Itoa(c.Rating), strconv.FormatInt(c.JoinedAtMs, 10), partyIDString(c.PartyID), strconv.Itoa(c.LatencyMs))
 	}
 	if err := s.requeue.Run(ctx, s.rdb, []string{}, args...).Err(); err != nil {
 		return fmt.Errorf("requeue script: %w", err)
