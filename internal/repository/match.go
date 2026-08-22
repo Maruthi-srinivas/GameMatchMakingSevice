@@ -34,9 +34,9 @@ func (r *MatchRepo) Create(ctx context.Context, m match.Match, players []NewMatc
 	defer tx.Rollback(ctx)
 
 	_, err = tx.Exec(ctx, `
-		INSERT INTO matches (id, game_mode, region, status)
-		VALUES ($1, $2, $3, $4)
-	`, m.ID, m.GameMode, m.Region, m.Status)
+		INSERT INTO matches (id, game_mode, region, status, quality_score, rating_spread, team_delta, avg_latency_ms, latency_spread)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`, m.ID, m.GameMode, m.Region, m.Status, m.QualityScore, m.RatingSpread, m.TeamDelta, m.AvgLatencyMs, m.LatencySpread)
 	if err != nil {
 		return fmt.Errorf("insert match: %w", err)
 	}
@@ -61,6 +61,7 @@ func (r *MatchRepo) Get(ctx context.Context, id uuid.UUID) (match.Match, error) 
 	const q = `
 		SELECT
 			m.id, m.game_mode, m.region, m.status, m.created_at,
+			m.quality_score, m.rating_spread, m.team_delta, m.avg_latency_ms, m.latency_spread,
 			mp.player_id, mp.team, mp.rating_at_match, p.username
 		FROM matches m
 		JOIN match_players mp ON mp.match_id = m.id
@@ -81,6 +82,7 @@ func (r *MatchRepo) Get(ctx context.Context, id uuid.UUID) (match.Match, error) 
 		var mp match.Player
 		err := rows.Scan(
 			&m.ID, &m.GameMode, &m.Region, &m.Status, &m.CreatedAt,
+			&m.QualityScore, &m.RatingSpread, &m.TeamDelta, &m.AvgLatencyMs, &m.LatencySpread,
 			&mp.PlayerID, &mp.Team, &mp.RatingAtMatch, &mp.Username,
 		)
 		if err != nil {
