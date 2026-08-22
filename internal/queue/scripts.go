@@ -3,8 +3,11 @@ package queue
 const (
 	StatusIdle    = "IDLE"
 	StatusQueued  = "QUEUED"
+	StatusClaimed = "CLAIMED"
 	StatusMatched = "MATCHED"
 )
+
+const claimsExpiringKey = "claims:expiring"
 
 const (
 	joinResultOK         = "OK"
@@ -38,11 +41,11 @@ if status == 'QUEUED' then
   end
   return 'CONFLICT'
 end
-if status == 'MATCHED' then
+if status == 'MATCHED' or status == 'CLAIMED' then
   return 'CONFLICT'
 end
 
-redis.call('HSET', stateKey, 'status', 'QUEUED', 'mode', mode, 'region', region, 'match_id', '', 'party_id', partyID)
+redis.call('HSET', stateKey, 'status', 'QUEUED', 'mode', mode, 'region', region, 'match_id', '', 'party_id', partyID, 'claim_token', '', 'worker_id', '')
 redis.call('EXPIRE', stateKey, ttl)
 redis.call('ZADD', queueKey, joinedAt, playerID)
 redis.call('HSET', entryKey, 'mode', mode, 'region', region, 'rating', rating, 'latency', latency, 'joined_at', joinedAt, 'party_id', partyID)
@@ -62,7 +65,7 @@ local queueKey = 'queue:' .. mode .. ':' .. region
 for i = 0, n - 1 do
   local pid = ARGV[7 + i * 3]
   local status = redis.call('HGET', 'player_state:' .. pid, 'status')
-  if status == 'MATCHED' then
+  if status == 'MATCHED' or status == 'CLAIMED' then
     return 'CONFLICT'
   end
   if status == 'QUEUED' then
@@ -82,7 +85,7 @@ for i = 0, n - 1 do
   local status = redis.call('HGET', 'player_state:' .. pid, 'status')
   if status ~= 'QUEUED' then
     anyNew = true
-    redis.call('HSET', 'player_state:' .. pid, 'status', 'QUEUED', 'mode', mode, 'region', region, 'match_id', '', 'party_id', partyID)
+    redis.call('HSET', 'player_state:' .. pid, 'status', 'QUEUED', 'mode', mode, 'region', region, 'match_id', '', 'party_id', partyID, 'claim_token', '', 'worker_id', '')
     redis.call('EXPIRE', 'player_state:' .. pid, ttl)
     redis.call('ZADD', queueKey, joinedAt, pid)
     redis.call('HSET', 'queue_entry:' .. pid, 'mode', mode, 'region', region, 'rating', rating, 'latency', latency, 'joined_at', joinedAt, 'party_id', partyID)
@@ -104,7 +107,7 @@ local status = redis.call('HGET', stateKey, 'status')
 if not status then
   return 'IDLE'
 end
-if status == 'MATCHED' then
+if status == 'MATCHED' or status == 'CLAIMED' then
   return 'CONFLICT'
 end
 if status ~= 'QUEUED' then
@@ -126,7 +129,7 @@ return 'OK'
 const leaveManyLua = `
 for i = 1, #ARGV do
   local status = redis.call('HGET', 'player_state:' .. ARGV[i], 'status')
-  if status == 'MATCHED' then
+  if status == 'MATCHED' or status == 'CLAIMED' then
     return 'CONFLICT'
   end
 end
@@ -155,8 +158,12 @@ return 'IDLE'
 const claimLua = `
 local queueKey = KEYS[1]
 local matchID = ARGV[1]
+local token = ARGV[2]
+local workerID = ARGV[3]
+local expireAt = ARGV[4]
+local ttl = tonumber(ARGV[5])
 
-for i = 2, #ARGV do
+for i = 6, #ARGV do
   local pid = ARGV[i]
   local status = redis.call('HGET', 'player_state:' .. pid, 'status')
   if status ~= 'QUEUED' then
@@ -172,13 +179,148 @@ for i = 2, #ARGV do
   end
 end
 
-for i = 2, #ARGV do
+local players = ''
+for i = 6, #ARGV do
   local pid = ARGV[i]
+  if i > 6 then
+    players = players .. ' '
+  end
+  players = players .. pid
   redis.call('ZREM', queueKey, pid)
+  redis.call('HSET', 'player_state:' .. pid, 'status', 'CLAIMED', 'match_id', matchID, 'claim_token', token, 'worker_id', workerID)
+  redis.call('PERSIST', 'player_state:' .. pid)
+  if ttl and ttl > 0 then
+    redis.call('EXPIRE', 'queue_entry:' .. pid, ttl)
+  end
+end
+
+local claimKey = 'claim:' .. matchID
+redis.call('HSET', claimKey, 'token', token, 'worker_id', workerID, 'match_id', matchID, 'queue', queueKey, 'players', players)
+redis.call('PEXPIREAT', claimKey, tonumber(expireAt) + 60000)
+redis.call('ZADD', 'claims:expiring', expireAt, matchID)
+return 1
+`
+
+const commitLua = `
+local matchID = ARGV[1]
+local token = ARGV[2]
+local claimKey = 'claim:' .. matchID
+local stored = redis.call('HGET', claimKey, 'token')
+if not stored or stored ~= token then
+  return 0
+end
+local players = redis.call('HGET', claimKey, 'players')
+if not players or players == '' then
+  return 0
+end
+for pid in string.gmatch(players, '%S+') do
+  local status = redis.call('HGET', 'player_state:' .. pid, 'status')
+  if status ~= 'CLAIMED' then
+    return 0
+  end
+  local existing = redis.call('HGET', 'player_state:' .. pid, 'claim_token')
+  if existing ~= token then
+    return 0
+  end
+end
+for pid in string.gmatch(players, '%S+') do
   redis.call('DEL', 'queue_entry:' .. pid)
-  redis.call('HSET', 'player_state:' .. pid, 'status', 'MATCHED', 'match_id', matchID)
+  redis.call('HSET', 'player_state:' .. pid, 'status', 'MATCHED', 'match_id', matchID, 'claim_token', '', 'worker_id', '')
   redis.call('PERSIST', 'player_state:' .. pid)
 end
+redis.call('DEL', claimKey)
+redis.call('ZREM', 'claims:expiring', matchID)
+return 1
+`
+
+const releaseLua = `
+local matchID = ARGV[1]
+local token = ARGV[2]
+local ttl = tonumber(ARGV[3])
+local claimKey = 'claim:' .. matchID
+local stored = redis.call('HGET', claimKey, 'token')
+if not stored or stored ~= token then
+  return 0
+end
+local players = redis.call('HGET', claimKey, 'players') or ''
+for pid in string.gmatch(players, '%S+') do
+  local status = redis.call('HGET', 'player_state:' .. pid, 'status')
+  if status == 'CLAIMED' then
+    local entry = redis.call('HGETALL', 'queue_entry:' .. pid)
+    local mode = ''
+    local region = ''
+    local joinedAt = '0'
+    for j = 1, #entry, 2 do
+      if entry[j] == 'mode' then mode = entry[j + 1] end
+      if entry[j] == 'region' then region = entry[j + 1] end
+      if entry[j] == 'joined_at' then joinedAt = entry[j + 1] end
+    end
+    if mode ~= '' and region ~= '' then
+      redis.call('ZADD', 'queue:' .. mode .. ':' .. region, joinedAt, pid)
+    end
+    redis.call('HSET', 'player_state:' .. pid, 'status', 'QUEUED', 'match_id', '', 'claim_token', '', 'worker_id', '')
+    if ttl and ttl > 0 then
+      redis.call('EXPIRE', 'player_state:' .. pid, ttl)
+      redis.call('EXPIRE', 'queue_entry:' .. pid, ttl)
+    end
+  end
+end
+redis.call('DEL', claimKey)
+redis.call('ZREM', 'claims:expiring', matchID)
+return 1
+`
+
+const expireLua = `
+local matchID = ARGV[1]
+local nowMs = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+local score = redis.call('ZSCORE', 'claims:expiring', matchID)
+if not score then
+  return 0
+end
+if tonumber(score) > nowMs then
+  return 0
+end
+local claimKey = 'claim:' .. matchID
+local players = redis.call('HGET', claimKey, 'players') or ''
+for pid in string.gmatch(players, '%S+') do
+  local status = redis.call('HGET', 'player_state:' .. pid, 'status')
+  if status == 'CLAIMED' then
+    local entry = redis.call('HGETALL', 'queue_entry:' .. pid)
+    local mode = ''
+    local region = ''
+    local joinedAt = '0'
+    for j = 1, #entry, 2 do
+      if entry[j] == 'mode' then mode = entry[j + 1] end
+      if entry[j] == 'region' then region = entry[j + 1] end
+      if entry[j] == 'joined_at' then joinedAt = entry[j + 1] end
+    end
+    if mode ~= '' and region ~= '' then
+      redis.call('ZADD', 'queue:' .. mode .. ':' .. region, joinedAt, pid)
+    end
+    redis.call('HSET', 'player_state:' .. pid, 'status', 'QUEUED', 'match_id', '', 'claim_token', '', 'worker_id', '')
+    if ttl and ttl > 0 then
+      redis.call('EXPIRE', 'player_state:' .. pid, ttl)
+      redis.call('EXPIRE', 'queue_entry:' .. pid, ttl)
+    end
+  end
+end
+redis.call('DEL', claimKey)
+redis.call('ZREM', 'claims:expiring', matchID)
+return 1
+`
+
+const renewLua = `
+local matchID = ARGV[1]
+local token = ARGV[2]
+local expireAt = ARGV[3]
+local claimKey = 'claim:' .. matchID
+local stored = redis.call('HGET', claimKey, 'token')
+if not stored or stored ~= token then
+  return 0
+end
+redis.call('ZADD', 'claims:expiring', expireAt, matchID)
+redis.call('PEXPIREAT', claimKey, tonumber(expireAt) + 60000)
 return 1
 `
 
@@ -190,7 +332,7 @@ local status = redis.call('HGET', stateKey, 'status')
 if not status then
   return 'IDLE'
 end
-if status == 'QUEUED' then
+if status == 'QUEUED' or status == 'CLAIMED' then
   return 'CONFLICT'
 end
 if status == 'MATCHED' then
@@ -215,10 +357,10 @@ while i <= #ARGV do
   local partyID = ARGV[i + 5]
   local latency = ARGV[i + 6]
   local status = redis.call('HGET', 'player_state:' .. pid, 'status')
-  if status == 'MATCHED' then
+  if status == 'MATCHED' or status == 'CLAIMED' then
     local queueKey = 'queue:' .. mode .. ':' .. region
     redis.call('ZADD', queueKey, joinedAt, pid)
-    redis.call('HSET', 'player_state:' .. pid, 'status', 'QUEUED', 'mode', mode, 'region', region, 'match_id', '', 'party_id', partyID)
+    redis.call('HSET', 'player_state:' .. pid, 'status', 'QUEUED', 'mode', mode, 'region', region, 'match_id', '', 'party_id', partyID, 'claim_token', '', 'worker_id', '')
     redis.call('EXPIRE', 'player_state:' .. pid, ttl)
     redis.call('HSET', 'queue_entry:' .. pid, 'mode', mode, 'region', region, 'rating', rating, 'latency', latency, 'joined_at', joinedAt, 'party_id', partyID)
     redis.call('EXPIRE', 'queue_entry:' .. pid, ttl)

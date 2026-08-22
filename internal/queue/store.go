@@ -12,8 +12,9 @@ import (
 )
 
 var (
-	ErrConflict    = errors.New("player is not available for this operation")
-	ErrClaimFailed = errors.New("failed to claim players")
+	ErrConflict     = errors.New("player is not available for this operation")
+	ErrClaimFailed  = errors.New("failed to claim players")
+	ErrCommitFailed = errors.New("failed to commit claim")
 )
 
 type Store struct {
@@ -25,6 +26,10 @@ type Store struct {
 	leave     *redis.Script
 	leaveMany *redis.Script
 	claim     *redis.Script
+	commit    *redis.Script
+	release   *redis.Script
+	expire    *redis.Script
+	renew     *redis.Script
 	requeue   *redis.Script
 	ret       *redis.Script
 }
@@ -57,6 +62,10 @@ func New(rdb *redis.Client, ttl time.Duration) *Store {
 		leave:     redis.NewScript(leaveLua),
 		leaveMany: redis.NewScript(leaveManyLua),
 		claim:     redis.NewScript(claimLua),
+		commit:    redis.NewScript(commitLua),
+		release:   redis.NewScript(releaseLua),
+		expire:    redis.NewScript(expireLua),
+		renew:     redis.NewScript(renewLua),
 		requeue:   redis.NewScript(requeueLua),
 		ret:       redis.NewScript(returnLua),
 	}
@@ -289,9 +298,19 @@ func (s *Store) Candidates(ctx context.Context, mode, region string, window int)
 	return out, nil
 }
 
-func (s *Store) Claim(ctx context.Context, matchID uuid.UUID, mode, region string, playerIDs []uuid.UUID) error {
-	args := make([]any, 0, 1+len(playerIDs))
-	args = append(args, matchID.String())
+func (s *Store) Claim(ctx context.Context, matchID uuid.UUID, mode, region string, playerIDs []uuid.UUID, token, workerID string, lease time.Duration) error {
+	if token == "" {
+		token = uuid.NewString()
+	}
+	if workerID == "" {
+		workerID = "worker"
+	}
+	if lease <= 0 {
+		lease = 5 * time.Second
+	}
+	expireAt := time.Now().Add(lease).UnixMilli()
+	args := make([]any, 0, 5+len(playerIDs))
+	args = append(args, matchID.String(), token, workerID, strconv.FormatInt(expireAt, 10), int(s.ttl.Seconds()))
 	for _, id := range playerIDs {
 		args = append(args, id.String())
 	}
@@ -303,6 +322,66 @@ func (s *Store) Claim(ctx context.Context, matchID uuid.UUID, mode, region strin
 		return ErrClaimFailed
 	}
 	return nil
+}
+
+func (s *Store) Commit(ctx context.Context, matchID uuid.UUID, token string) error {
+	ok, err := s.commit.Run(ctx, s.rdb, []string{}, matchID.String(), token).Int()
+	if err != nil {
+		return fmt.Errorf("commit script: %w", err)
+	}
+	if ok != 1 {
+		return ErrCommitFailed
+	}
+	return nil
+}
+
+func (s *Store) Release(ctx context.Context, matchID uuid.UUID, token string) error {
+	ok, err := s.release.Run(ctx, s.rdb, []string{}, matchID.String(), token, int(s.ttl.Seconds())).Int()
+	if err != nil {
+		return fmt.Errorf("release script: %w", err)
+	}
+	if ok != 1 {
+		return ErrClaimFailed
+	}
+	return nil
+}
+
+func (s *Store) Renew(ctx context.Context, matchID uuid.UUID, token string, lease time.Duration) error {
+	if lease <= 0 {
+		lease = 5 * time.Second
+	}
+	expireAt := time.Now().Add(lease).UnixMilli()
+	ok, err := s.renew.Run(ctx, s.rdb, []string{}, matchID.String(), token, strconv.FormatInt(expireAt, 10)).Int()
+	if err != nil {
+		return fmt.Errorf("renew script: %w", err)
+	}
+	if ok != 1 {
+		return ErrClaimFailed
+	}
+	return nil
+}
+
+func (s *Store) SweepExpired(ctx context.Context, now time.Time) (int, error) {
+	ids, err := s.rdb.ZRangeByScore(ctx, claimsExpiringKey, &redis.ZRangeBy{
+		Min: "-inf",
+		Max: strconv.FormatInt(now.UnixMilli(), 10),
+	}).Result()
+	if err != nil {
+		return 0, fmt.Errorf("list expired claims: %w", err)
+	}
+	n := 0
+	ttl := int(s.ttl.Seconds())
+	nowMs := strconv.FormatInt(now.UnixMilli(), 10)
+	for _, id := range ids {
+		ok, err := s.expire.Run(ctx, s.rdb, []string{}, id, nowMs, ttl).Int()
+		if err != nil {
+			return n, fmt.Errorf("expire claim %s: %w", id, err)
+		}
+		if ok == 1 {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (s *Store) Requeue(ctx context.Context, cands []Candidate) error {

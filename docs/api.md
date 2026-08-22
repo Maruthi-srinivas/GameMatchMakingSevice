@@ -1,4 +1,4 @@
-# BEMATCHSERVICE V5 API
+# BEMATCHSERVICE V6 API
 
 Base URL: `http://localhost:8080`  
 Content-Type: `application/json`  
@@ -14,7 +14,7 @@ Error body (all failures):
 |---|---|
 | 400 | Bad JSON, missing fields, invalid UUID |
 | 404 | Player or match not found |
-| 409 | Player already queued (different queue) or already matched |
+| 409 | Player already queued, claimed, or matched; or `Idempotency-Key` reused with a different request |
 | 500 | Internal error |
 
 ---
@@ -37,7 +37,7 @@ curl.exe -s http://localhost:8080/healthz
 
 ## 2. POST /matchmaking/join
 
-Enqueue a player. Idempotent if already queued for the same `game_mode` + `region`.
+Enqueue a player. Idempotent if already queued for the same `game_mode` + `region`. Optional header `Idempotency-Key` (max 128 chars, stored ~10 minutes): replay the first response for the same key + player + mode + region without a second queue mutation. The same key with a different player, mode, region, or operation returns 409. No `request_id` in the JSON body.
 
 **Body**
 
@@ -61,15 +61,22 @@ Enqueue a player. Idempotent if already queued for the same `game_mode` + `regio
 ```
 
 - 404 if player does not exist
-- 409 if already `QUEUED` for a different mode/region, or already `MATCHED`
+- 409 if already `QUEUED` for a different mode/region, or already `CLAIMED` / `MATCHED`
 - Ping is **not** in the join body. The worker uses `players.latency_ms`.
 - Region in the body selects the queue (`queue:{mode}:{region}`). NA and EU never mix.
+
+```bash
+curl.exe -s -X POST http://localhost:8080/matchmaking/join ^
+  -H "Content-Type: application/json" ^
+  -H "Idempotency-Key: join-player01-1" ^
+  -d "{\"player_id\":\"00000000-0000-4000-8000-000000000001\",\"game_mode\":\"ranked_5v5\",\"region\":\"na\"}"
+```
 
 ---
 
 ## 3. POST /matchmaking/leave
 
-Leave the queue. Allowed only from `QUEUED`. Idempotent if already `IDLE`.
+Leave the queue. Allowed only from `QUEUED`. Idempotent if already `IDLE`. Optional `Idempotency-Key` header (same replay rules as join).
 
 **Body**
 
@@ -88,7 +95,7 @@ Leave the queue. Allowed only from `QUEUED`. Idempotent if already `IDLE`.
 }
 ```
 
-- 409 if player is `MATCHED` (use `POST /matchmaking/return` instead)
+- 409 if player is `CLAIMED` or `MATCHED` (use `POST /matchmaking/return` only after `MATCHED`)
 
 ---
 
@@ -114,7 +121,7 @@ Release **only this player** from a live match back to `IDLE`. Other players in 
 ```
 
 - 404 if the player does not exist
-- 409 if the player is `QUEUED` (use `POST /matchmaking/leave`)
+- 409 if the player is `QUEUED` (use `POST /matchmaking/leave`) or `CLAIMED` (wait for commit or lease expiry)
 
 ---
 
@@ -146,6 +153,18 @@ Queued:
 }
 ```
 
+Claimed (brief window while a worker holds the lease; not a lobby you can leave or return from):
+
+```json
+{
+  "player_id": "00000000-0000-4000-8000-000000000001",
+  "status": "CLAIMED",
+  "game_mode": "ranked_5v5",
+  "region": "na",
+  "match_id": "7feedaed-f162-4494-9df7-8e25e7246035"
+}
+```
+
 Matched:
 
 ```json
@@ -158,7 +177,7 @@ Matched:
 }
 ```
 
-Statuses: `IDLE` → `QUEUED` → `MATCHED`. `POST /matchmaking/return` sends a `MATCHED` player back to `IDLE` without releasing the rest of the match.
+Statuses: `IDLE` → `QUEUED` → `CLAIMED` → `MATCHED`. `POST /matchmaking/return` sends a `MATCHED` player back to `IDLE` without releasing the rest of the match. `CLAIMED` conflicts on join, leave, and return until the worker commits or the lease expires and players are requeued.
 
 ```bash
 curl.exe -s "http://localhost:8080/matchmaking/status?player_id=00000000-0000-4000-8000-000000000001"
@@ -191,7 +210,7 @@ curl.exe -s http://localhost:8080/players/00000000-0000-4000-8000-000000000001
 
 ## 6. GET /matches/{matchId}
 
-Match after the worker claims 10 players (two teams of 5).
+Match after the worker claims 10 players, persists the row, and commits the lease to `MATCHED` (two teams of 5).
 
 **Response 200**
 
@@ -250,7 +269,9 @@ Events:
 { "type": "MATCH_FOUND", "match_id": "...", "player_ids": ["..."], "game_mode": "ranked_5v5", "region": "na", "teams": [] }
 ```
 
-`SERVER_READY` is not in V5. Kafka / Redis Streams are not used.
+`MATCH_FOUND` is emitted only after Postgres persist and Lua commit (`CLAIMED` → `MATCHED`). Clients may poll `CLAIMED` for a few hundred milliseconds first.
+
+`SERVER_READY` is not in V6. Kafka / Redis Streams are not used.
 
 ---
 
@@ -288,8 +309,8 @@ Response:
 | # | Method | Path | Purpose |
 |---|---|---|---|
 | 1 | GET | `/healthz` | Liveness |
-| 2 | POST | `/matchmaking/join` | Enter queue (leader queues party) |
-| 3 | POST | `/matchmaking/leave` | Leave queue (leader leaves party) |
+| 2 | POST | `/matchmaking/join` | Enter queue (leader queues party). Optional `Idempotency-Key` |
+| 3 | POST | `/matchmaking/leave` | Leave queue (leader leaves party). Optional `Idempotency-Key` |
 | 4 | POST | `/matchmaking/return` | Leave match for this player only (`MATCHED` → `IDLE`) |
 | 5 | GET | `/matchmaking/status` | Poll state |
 | 6 | GET | `/players/{playerId}` | Player profile |
@@ -301,4 +322,4 @@ Response:
 | 12 | DELETE | `/parties/{partyId}/members/{playerId}` | Remove member |
 | 13 | POST | `/parties/{partyId}/disband` | Disband party |
 
-Not in V5: accept, cancel, complete, game-server allocate, `SERVER_READY`, Kafka.
+Not in V6: accept, cancel, complete, game-server allocate, `SERVER_READY`, Kafka, Redis Streams.

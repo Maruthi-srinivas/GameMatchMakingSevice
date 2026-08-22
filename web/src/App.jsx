@@ -55,6 +55,8 @@ export default function App() {
             setMe(agent);
             setMatch(found);
           }
+        } else if (status.status === "CLAIMED") {
+          if (!cancelled) setMe(agent);
         } else if (status.status === "QUEUED") {
           await matchmaking.leave(agent.id).catch(() => {});
           if (!cancelled) setMe(agent);

@@ -17,15 +17,17 @@ import (
 )
 
 type Worker struct {
-	queue   *queue.Store
-	matches *repository.MatchRepo
-	parties *repository.PartyRepo
-	bus     EventPublisher
-	queues  []config.QueueRef
-	window  int
-	tick    time.Duration
-	mmr     MMRConfig
-	log     *slog.Logger
+	queue      *queue.Store
+	matches    *repository.MatchRepo
+	parties    *repository.PartyRepo
+	bus        EventPublisher
+	queues     []config.QueueRef
+	window     int
+	tick       time.Duration
+	mmr        MMRConfig
+	workerID   string
+	claimLease time.Duration
+	log        *slog.Logger
 }
 
 func NewWorker(q *queue.Store, matches *repository.MatchRepo, parties *repository.PartyRepo, bus EventPublisher, cfg config.Config, log *slog.Logger) *Worker {
@@ -41,7 +43,7 @@ func NewWorker(q *queue.Store, matches *repository.MatchRepo, parties *repositor
 	if latencyEvery <= 0 {
 		latencyEvery = 5000
 	}
-	return &Worker{
+	w := &Worker{
 		queue:   q,
 		matches: matches,
 		parties: parties,
@@ -60,15 +62,24 @@ func NewWorker(q *queue.Store, matches *repository.MatchRepo, parties *repositor
 			LatencyMax:           cfg.LatencyMaxRange,
 			LatencyWeight:        cfg.LatencyWeight,
 		},
-		log: log,
+		workerID:   cfg.WorkerID,
+		claimLease: cfg.ClaimLease,
+		log:        log,
 	}
+	if w.workerID == "" {
+		w.workerID = "worker"
+	}
+	if w.claimLease <= 0 {
+		w.claimLease = 5 * time.Second
+	}
+	return w
 }
 
 func (w *Worker) Run(ctx context.Context) error {
 	ticker := time.NewTicker(w.tick)
 	defer ticker.Stop()
 
-	w.log.Info("worker started", "tick", w.tick, "queues", len(w.queues))
+	w.log.Info("worker started", "id", w.workerID, "tick", w.tick, "lease", w.claimLease, "queues", len(w.queues))
 	for {
 		if err := w.tickOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			w.log.Error("worker tick failed", "err", err)
@@ -83,6 +94,9 @@ func (w *Worker) Run(ctx context.Context) error {
 }
 
 func (w *Worker) tickOnce(ctx context.Context) error {
+	if _, err := w.queue.SweepExpired(ctx, time.Now()); err != nil {
+		return err
+	}
 	for _, q := range w.queues {
 		if err := w.processQueue(ctx, q.Mode, q.Region); err != nil {
 			return err
@@ -126,18 +140,22 @@ func (w *Worker) processQueue(ctx context.Context, mode, region string) error {
 
 	quality := ComputeQuality(assignments)
 	matchID := uuid.New()
+	token := uuid.NewString()
 	ids := make([]uuid.UUID, 0, len(assignments))
 	for _, a := range assignments {
 		ids = append(ids, a.PlayerID)
 	}
 
-	if err := w.queue.Claim(ctx, matchID, mode, region, ids); err != nil {
+	if err := w.queue.Claim(ctx, matchID, mode, region, ids, token, w.workerID, w.claimLease); err != nil {
 		if errors.Is(err, queue.ErrClaimFailed) {
-			w.log.Info("claim lost, will retry", "mode", mode, "region", region)
+			w.log.Info("claim lost, will retry", "mode", mode, "region", region, "worker", w.workerID)
 			return nil
 		}
 		return err
 	}
+
+	stopRenew := w.renewWhile(ctx, matchID, token)
+	defer stopRenew()
 
 	m := match.Match{
 		ID:            matchID,
@@ -160,10 +178,15 @@ func (w *Worker) processQueue(ctx context.Context, mode, region string) error {
 	}
 
 	if err := w.matches.Create(ctx, m, players); err != nil {
-		w.log.Error("persist match failed, requeueing players", "match_id", matchID, "err", err)
-		if rqErr := w.queue.Requeue(ctx, selected); rqErr != nil {
-			return errors.Join(err, rqErr)
+		w.log.Error("persist match failed, releasing claim", "match_id", matchID, "err", err)
+		if relErr := w.queue.Release(ctx, matchID, token); relErr != nil {
+			return errors.Join(err, relErr)
 		}
+		return err
+	}
+
+	if err := w.queue.Commit(ctx, matchID, token); err != nil {
+		w.log.Error("commit claim failed", "match_id", matchID, "err", err)
 		return err
 	}
 
@@ -184,8 +207,34 @@ func (w *Worker) processQueue(ctx context.Context, mode, region string) error {
 		"quality", quality.Score,
 		"avg_latency_ms", quality.AvgLatency,
 		"latency_spread", quality.LatencySpread,
+		"worker", w.workerID,
 	)
 	return nil
+}
+
+func (w *Worker) renewWhile(ctx context.Context, matchID uuid.UUID, token string) func() {
+	lease := w.claimLease
+	if lease <= 0 {
+		lease = 5 * time.Second
+	}
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(lease / 2)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := w.queue.Renew(ctx, matchID, token, lease); err != nil {
+					w.log.Warn("renew claim failed", "match_id", matchID, "err", err)
+				}
+			}
+		}
+	}()
+	return func() { close(done) }
 }
 
 func FlattenCount(units []Unit) int {

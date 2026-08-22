@@ -17,7 +17,7 @@ func liveStore(t *testing.T) *Store {
 	if addr == "" {
 		t.Skip("REDIS_ADDR not set")
 	}
-	rdb := redis.NewClient(&redis.Options{Addr: addr})
+	rdb := redis.NewClient(&redis.Options{Addr: addr, DB: 15})
 	t.Cleanup(func() { _ = rdb.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -41,7 +41,11 @@ func TestReturnToLobbyReleasesOnlyMatchedPlayer(t *testing.T) {
 	if _, _, err := store.Join(ctx, b, "ranked_5v5", "na", 860, 27); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Claim(ctx, matchID, "ranked_5v5", "na", []uuid.UUID{a, b}); err != nil {
+	token := uuid.NewString()
+	if err := store.Claim(ctx, matchID, "ranked_5v5", "na", []uuid.UUID{a, b}, token, "test-worker", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Commit(ctx, matchID, token); err != nil {
 		t.Fatal(err)
 	}
 

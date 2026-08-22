@@ -15,6 +15,7 @@ import (
 	"bematchservice/internal/matchmaking"
 	"bematchservice/internal/notification"
 	"bematchservice/internal/party"
+	"bematchservice/internal/queue"
 	"bematchservice/internal/repository"
 )
 
@@ -22,11 +23,12 @@ type Server struct {
 	svc *matchmaking.Service
 	hub *notification.Hub
 	bus *notification.Bus
+	q   *queue.Store
 	log *slog.Logger
 }
 
-func New(svc *matchmaking.Service, hub *notification.Hub, bus *notification.Bus, log *slog.Logger) http.Handler {
-	s := &Server{svc: svc, hub: hub, bus: bus, log: log}
+func New(svc *matchmaking.Service, hub *notification.Hub, bus *notification.Bus, q *queue.Store, log *slog.Logger) http.Handler {
+	s := &Server{svc: svc, hub: hub, bus: bus, q: q, log: log}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("POST /matchmaking/join", s.join)
@@ -86,12 +88,13 @@ func (s *Server) join(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	st, err := s.svc.Join(r.Context(), playerID, mode, region)
-	if err != nil {
-		s.writeSvcError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, toStatusResponse(st))
+	s.respondIdempotent(w, r, "join", playerID.String(), mode, region, func() (int, any) {
+		st, err := s.svc.Join(r.Context(), playerID, mode, region)
+		if err != nil {
+			return s.svcStatus(err)
+		}
+		return http.StatusOK, toStatusResponse(st)
+	})
 }
 
 func (s *Server) leave(w http.ResponseWriter, r *http.Request) {
@@ -106,12 +109,13 @@ func (s *Server) leave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	st, err := s.svc.Leave(r.Context(), playerID)
-	if err != nil {
-		s.writeSvcError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, toStatusResponse(st))
+	s.respondIdempotent(w, r, "leave", playerID.String(), "", "", func() (int, any) {
+		st, err := s.svc.Leave(r.Context(), playerID)
+		if err != nil {
+			return s.svcStatus(err)
+		}
+		return http.StatusOK, toStatusResponse(st)
+	})
 }
 
 func (s *Server) returnToLobby(w http.ResponseWriter, r *http.Request) {
@@ -332,31 +336,89 @@ func (s *Server) disbandParty(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeSvcError(w http.ResponseWriter, err error) {
+	status, body := s.svcStatus(err)
+	writeJSON(w, status, body)
+}
+
+func (s *Server) svcStatus(err error) (int, any) {
 	switch {
 	case errors.Is(err, matchmaking.ErrPlayerNotFound), errors.Is(err, matchmaking.ErrPartyNotFound), errors.Is(err, repository.ErrNotFound):
-		writeError(w, http.StatusNotFound, "not found")
+		return http.StatusNotFound, errorResponse{Error: "not found"}
 	case errors.Is(err, matchmaking.ErrConflict):
-		writeError(w, http.StatusConflict, "player already queued or matched")
+		return http.StatusConflict, errorResponse{Error: "player already queued or matched"}
+	case errors.Is(err, matchmaking.ErrIdempotencyConflict):
+		return http.StatusConflict, errorResponse{Error: "idempotency key reused with a different request"}
 	case errors.Is(err, matchmaking.ErrStillQueued):
-		writeError(w, http.StatusConflict, "player is queued; use leave instead")
+		return http.StatusConflict, errorResponse{Error: "player is queued; use leave instead"}
 	case errors.Is(err, matchmaking.ErrAlreadyInParty):
-		writeError(w, http.StatusConflict, "player already in a party")
+		return http.StatusConflict, errorResponse{Error: "player already in a party"}
 	case errors.Is(err, matchmaking.ErrPartyFull):
-		writeError(w, http.StatusConflict, "party is full")
+		return http.StatusConflict, errorResponse{Error: "party is full"}
 	case errors.Is(err, matchmaking.ErrPartyTooLarge):
-		writeError(w, http.StatusBadRequest, "party larger than 5 cannot queue")
+		return http.StatusBadRequest, errorResponse{Error: "party larger than 5 cannot queue"}
 	case errors.Is(err, matchmaking.ErrPartyNotOpen):
-		writeError(w, http.StatusConflict, "party is not open")
+		return http.StatusConflict, errorResponse{Error: "party is not open"}
 	case errors.Is(err, matchmaking.ErrNotLeader):
-		writeError(w, http.StatusConflict, "only the party leader can perform this action")
+		return http.StatusConflict, errorResponse{Error: "only the party leader can perform this action"}
 	case errors.Is(err, matchmaking.ErrMemberCannotLeave):
-		writeError(w, http.StatusConflict, "party members cannot leave the queue independently")
+		return http.StatusConflict, errorResponse{Error: "party members cannot leave the queue independently"}
 	case errors.Is(err, matchmaking.ErrMemberCannotJoin):
-		writeError(w, http.StatusConflict, "party members must be queued by the leader")
+		return http.StatusConflict, errorResponse{Error: "party members must be queued by the leader"}
 	default:
 		s.log.Error("request failed", "err", err)
-		writeError(w, http.StatusInternalServerError, "internal error")
+		return http.StatusInternalServerError, errorResponse{Error: "internal error"}
 	}
+}
+
+func (s *Server) respondIdempotent(w http.ResponseWriter, r *http.Request, op, playerID, mode, region string, next func() (int, any)) {
+	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if key == "" || s.q == nil {
+		status, body := next()
+		writeJSON(w, status, body)
+		return
+	}
+	if len(key) > 128 {
+		writeError(w, http.StatusBadRequest, "Idempotency-Key is too long")
+		return
+	}
+
+	rec, ok, err := s.q.IdemGet(r.Context(), key)
+	if err != nil {
+		s.log.Error("idempotency get failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if ok {
+		if rec.Op != op || rec.PlayerID != playerID || rec.Mode != mode || rec.Region != region {
+			writeError(w, http.StatusConflict, "idempotency key reused with a different request")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(rec.Status)
+		if len(rec.Body) > 0 {
+			_, _ = w.Write(rec.Body)
+			if rec.Body[len(rec.Body)-1] != '\n' {
+				_, _ = w.Write([]byte{'\n'})
+			}
+		}
+		return
+	}
+
+	status, body := next()
+	payload, err := json.Marshal(body)
+	if err != nil {
+		writeJSON(w, status, body)
+		return
+	}
+	_ = s.q.IdemSet(r.Context(), key, queue.IdempotencyRecord{
+		Op:       op,
+		PlayerID: playerID,
+		Mode:     mode,
+		Region:   region,
+		Status:   status,
+		Body:     payload,
+	})
+	writeJSON(w, status, body)
 }
 
 func toStatusResponse(st matchmaking.Status) statusResponse {

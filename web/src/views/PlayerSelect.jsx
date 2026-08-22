@@ -8,7 +8,7 @@ export function PlayerSelect({ statuses, onSelect }) {
   const renderGrid = (players) =>
     players.map((agent, index) => {
       const status = statuses[agent.id]?.status || "IDLE";
-      const locked = status === "MATCHED" || status === "QUEUED";
+      const locked = status === "MATCHED" || status === "CLAIMED" || status === "QUEUED";
       return (
         <div key={agent.id} className="select-card" style={{ animationDelay: `${index * 40}ms` }}>
           <AgentCard agent={agent} status={status} locked={locked} onSelect={onSelect} />
@@ -22,7 +22,7 @@ export function PlayerSelect({ statuses, onSelect }) {
         <p className="eyebrow">BEMATCH // RANKED</p>
         <h1>Select your agent</h1>
         <p className="lede">
-          Choose a seed operative. Locked cards are already queued or in a live match — restart Redis to reset the pool.
+          Choose a seed operative. Locked cards are already queued, matching, or in a live match — restart Redis to reset the pool.
         </p>
       </header>
       <section>

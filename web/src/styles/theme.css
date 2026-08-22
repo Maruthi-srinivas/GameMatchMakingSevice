@@ -154,6 +154,7 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .rank-diamond { color: var(--diamond); border-color: rgba(155, 140, 255, 0.45); }
 .status-idle { color: var(--muted); }
 .status-queued { color: var(--gold); }
+.status-claimed { color: var(--gold); }
 .status-matched { color: var(--cyan); }
 .ping-good { color: var(--cyan); }
 .ping-ok { color: var(--gold); }

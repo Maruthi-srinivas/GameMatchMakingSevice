@@ -1,8 +1,8 @@
-# Game Matchmaking Service (V5)
+# Game Matchmaking Service (V6)
 
 Docker-first 5v5 matchmaking backend. The host only needs **Docker Desktop** (or Docker Engine + Compose). Do not install Go, Node, Redis, or PostgreSQL locally.
 
-V5 adds REST join/leave/status, a worker that matches **10 players into two teams of 5**, Redis queues, Postgres persistence, **WebSocket events**, **expanding MMR windows**, **party matchmaking**, and **ping-aware regional queues**. There is no game-server simulator yet.
+V6 adds **multiple matchmaking workers** with atomic `CLAIMED` leases (they expire if a worker crashes) and optional `Idempotency-Key` headers on JOIN/LEAVE. Events stay on Redis pub/sub. There is no Kafka, no Redis Streams, and no game-server simulator yet.
 
 ## Quick start
 
@@ -17,6 +17,7 @@ Wait until `api` is healthy, then the API is at `http://localhost:8080` and the 
 
 ```bash
 docker compose up --build
+docker compose up --build --scale worker=2
 docker compose up -d
 docker compose ps
 docker compose logs -f api
@@ -29,7 +30,24 @@ docker compose down
 docker compose down -v   # destroys the postgres volume; use carefully
 ```
 
-If you have `make`: `make up`, `make down`, `make logs-api`, `make test`.
+If you have `make`: `make up`, `make up-workers` (two workers), `make down`, `make logs-api`, `make test`.
+
+### Scale workers (V6)
+
+The worker service has no fixed `container_name`, so Compose can start replicas. Each replica uses `WORKER_ID` or the container hostname and holds a short claim lease (`CLAIM_LEASE_MS`, default 5000).
+
+```bash
+docker compose up --build --scale worker=2
+```
+
+Two workers cannot persist the same 10 players: Lua claims all 10 as `CLAIMED` or none. The loser retries next tick. `MATCH_FOUND` is published only after Postgres insert and a Lua commit to `MATCHED`.
+
+**Kill-worker demo:** queue 10 players, then kill one worker while it is claiming. Those players return to `QUEUED` when the lease expires (default 5s) and the surviving worker matches them.
+
+```bash
+docker compose ps
+docker kill <worker-container-id>
+```
 
 ## Lobby UI
 
@@ -41,7 +59,7 @@ docker compose up --build
 
 Open [http://localhost:3000](http://localhost:3000). Then:
 
-1. Pick an agent on the roster. `QUEUED` / `MATCHED` cards are locked; hover them to see why.
+1. Pick an agent on the roster. `QUEUED` / `CLAIMED` / `MATCHED` cards are locked; hover them to see why.
 2. Invite same-region idle agents into your party (max 5). They stay on your team when a match forms.
 3. Click **Find Match**. The client silently fills remaining seats in your region with similar rating and ping so a 5v5 can form. Cancel dequeues you, your party, and those fillers.
 4. Wait for the cinematic **MATCH FOUND** board (WebSocket `MATCH_FOUND`, with status poll as fallback). Quality score, team averages, and ping stats appear there.
@@ -96,10 +114,10 @@ Full request/response examples: [docs/api.md](docs/api.md).
 | Method | Path | Notes |
 |---|---|---|
 | `GET` | `/healthz` | Liveness |
-| `POST` | `/matchmaking/join` | Body: `player_id`, `game_mode`, `region`. Leader join queues the whole party |
-| `POST` | `/matchmaking/leave` | Body: `player_id`. Leader leave dequeues the party |
-| `POST` | `/matchmaking/return` | Body: `player_id`. `MATCHED` → `IDLE` for this player only |
-| `GET` | `/matchmaking/status?player_id=` | `IDLE`, `QUEUED`, or `MATCHED` |
+| `POST` | `/matchmaking/join` | Body: `player_id`, `game_mode`, `region`. Optional header `Idempotency-Key`. Leader join queues the whole party |
+| `POST` | `/matchmaking/leave` | Body: `player_id`. Optional header `Idempotency-Key`. Leader leave dequeues the party |
+| `POST` | `/matchmaking/return` | Body: `player_id`. `MATCHED` → `IDLE` for this player only. `CLAIMED` conflicts |
+| `GET` | `/matchmaking/status?player_id=` | `IDLE`, `QUEUED`, `CLAIMED`, or `MATCHED` |
 | `GET` | `/ws/matchmaking?player_id=` | WebSocket: `QUEUE_JOINED`, `QUEUE_UPDATED`, `MATCH_FOUND` |
 | `GET` | `/players/{playerId}` | Seed player profile (includes `latency_ms`) |
 | `GET` | `/matches/{matchId}` | Two teams of 5, quality score, ping stats |
@@ -109,7 +127,9 @@ Full request/response examples: [docs/api.md](docs/api.md).
 | `DELETE` | `/parties/{partyId}/members/{playerId}` | Query: `actor_id` |
 | `POST` | `/parties/{partyId}/disband` | Body: `leader_id` |
 
-State machine: `IDLE → QUEUED → MATCHED`. Leave: `QUEUED → IDLE`. Leader leave dequeues the whole party. `POST /matchmaking/return` sends a `MATCHED` player back to `IDLE`; the other players in that match stay `MATCHED` until they return or Redis is cleared.
+State machine: `IDLE → QUEUED → CLAIMED → MATCHED`. Leave: `QUEUED → IDLE`. Leader leave dequeues the whole party. Join/leave/return all conflict while `CLAIMED` (not a lobby you can return from). `POST /matchmaking/return` sends a `MATCHED` player back to `IDLE`; the other players in that match stay `MATCHED` until they return or Redis is cleared.
+
+Optional `Idempotency-Key` on JOIN and LEAVE (TTL ~10 minutes): the same key plus the same player/mode/region replays the stored JSON without a second queue mutation. The same key with a different player or operation returns 409. An empty header keeps the existing Lua `IDEMPOTENT` behavior for a repeat join of the same mode/region.
 
 ## Verify V1 (10-player match)
 
@@ -183,7 +203,7 @@ docker compose --profile test run --rm test
 - `internal/matchmaking` — join/leave/status, expanding MMR + ping windows, party packing, snake-draft teams
 - `internal/notification` — WebSocket hub + Redis pub/sub events
 - `internal/party` — party domain
-- `internal/queue` — Redis queue, Lua join/leave/claim
+- `internal/queue` — Redis queue, Lua join/leave/claim/commit/lease
 - `internal/repository` — Postgres
 - `migrations/` — schema + seed players
 - `web/` — React lobby (Vite); built in the frontend image

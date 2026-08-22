@@ -1,7 +1,10 @@
-.PHONY: up up-d down down-v ps logs-api logs-worker migrate test
+.PHONY: up up-d up-workers down down-v ps logs-api logs-worker migrate test
 
 up:
 	docker compose up --build
+
+up-workers:
+	docker compose up --build --scale worker=2
 
 up-d:
 	docker compose up --build -d

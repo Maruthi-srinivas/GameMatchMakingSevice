@@ -73,7 +73,7 @@ export function useQueue(me, party, { refreshStatuses, onError, onMatch } = {}) 
             onMatchRef.current?.(match);
             return;
           }
-          if (status.status !== "QUEUED") {
+          if (status.status !== "QUEUED" && status.status !== "CLAIMED") {
             searchingRef.current = false;
             setSearching(false);
             onErrorRef.current?.(err.message);

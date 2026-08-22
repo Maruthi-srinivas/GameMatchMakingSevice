@@ -18,6 +18,7 @@ export function AgentPortrait({ agent, size = "md" }) {
 
 function lockMessage(status) {
   if (status === "MATCHED") return "This agent is in a match";
+  if (status === "CLAIMED") return "This agent is matching";
   if (status === "QUEUED") return "This agent is in queue";
   return "";
 }

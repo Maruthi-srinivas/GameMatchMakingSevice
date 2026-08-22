@@ -63,7 +63,7 @@ func run(log *slog.Logger) error {
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           httpapi.New(svc, hub, bus, log),
+		Handler:           httpapi.New(svc, hub, bus, q, log),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

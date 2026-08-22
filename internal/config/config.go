@@ -25,6 +25,8 @@ type Config struct {
 	LatencyExpandBy    int
 	LatencyMaxRange    int
 	LatencyWeight      int
+	WorkerID           string
+	ClaimLease         time.Duration
 }
 
 type QueueRef struct {
@@ -81,6 +83,23 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	claimMS, err := envInt("CLAIM_LEASE_MS", 5000)
+	if err != nil {
+		return Config{}, err
+	}
+
+	workerID := env("WORKER_ID", "")
+	if workerID == "" {
+		workerID = env("HOSTNAME", "")
+	}
+	if workerID == "" {
+		if host, err := os.Hostname(); err == nil {
+			workerID = strings.TrimSpace(host)
+		}
+	}
+	if workerID == "" {
+		workerID = "worker"
+	}
 
 	cfg := Config{
 		DatabaseURL:        env("DATABASE_URL", "postgres://matchmaking:matchmaking@postgres:5432/matchmaking?sslmode=disable"),
@@ -99,6 +118,8 @@ func Load() (Config, error) {
 		LatencyExpandBy:    latBy,
 		LatencyMaxRange:    latMax,
 		LatencyWeight:      latWeight,
+		WorkerID:           workerID,
+		ClaimLease:         time.Duration(claimMS) * time.Millisecond,
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")
