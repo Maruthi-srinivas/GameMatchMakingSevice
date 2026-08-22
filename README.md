@@ -41,11 +41,11 @@ docker compose up --build
 
 Open [http://localhost:3000](http://localhost:3000). Then:
 
-1. Pick an agent on the roster. `QUEUED` / `MATCHED` cards are locked.
+1. Pick an agent on the roster. `QUEUED` / `MATCHED` cards are locked; hover them to see why.
 2. Invite same-region idle agents into your party (max 5). They stay on your team when a match forms.
 3. Click **Find Match**. The client silently fills remaining seats in your region with similar rating and ping so a 5v5 can form. Cancel dequeues you, your party, and those fillers.
 4. Wait for the cinematic **MATCH FOUND** board (WebSocket `MATCH_FOUND`, with status poll as fallback). Quality score, team averages, and ping stats appear there.
-5. **Back to roster** returns to agent select. `MATCHED` is terminal until Redis is cleared, so those ten agents stay locked. Pick remaining idle agents to play again, or reset the pool:
+5. **Return to lobby** releases **you** to `IDLE` and opens the lobby so you can queue again. The other nine players stay `MATCHED` and locked on the roster. Use **Switch** in the lobby header to go back to agent select. To unlock everyone at once:
 
 ```bash
 docker compose restart redis
@@ -98,6 +98,7 @@ Full request/response examples: [docs/api.md](docs/api.md).
 | `GET` | `/healthz` | Liveness |
 | `POST` | `/matchmaking/join` | Body: `player_id`, `game_mode`, `region`. Leader join queues the whole party |
 | `POST` | `/matchmaking/leave` | Body: `player_id`. Leader leave dequeues the party |
+| `POST` | `/matchmaking/return` | Body: `player_id`. `MATCHED` → `IDLE` for this player only |
 | `GET` | `/matchmaking/status?player_id=` | `IDLE`, `QUEUED`, or `MATCHED` |
 | `GET` | `/ws/matchmaking?player_id=` | WebSocket: `QUEUE_JOINED`, `QUEUE_UPDATED`, `MATCH_FOUND` |
 | `GET` | `/players/{playerId}` | Seed player profile (includes `latency_ms`) |
@@ -108,7 +109,7 @@ Full request/response examples: [docs/api.md](docs/api.md).
 | `DELETE` | `/parties/{partyId}/members/{playerId}` | Query: `actor_id` |
 | `POST` | `/parties/{partyId}/disband` | Body: `leader_id` |
 
-State machine: `IDLE → QUEUED → MATCHED`. Leave: `QUEUED → IDLE`. Leader leave dequeues the whole party. `MATCHED` is terminal until Redis is cleared.
+State machine: `IDLE → QUEUED → MATCHED`. Leave: `QUEUED → IDLE`. Leader leave dequeues the whole party. `POST /matchmaking/return` sends a `MATCHED` player back to `IDLE`; the other players in that match stay `MATCHED` until they return or Redis is cleared.
 
 ## Verify V1 (10-player match)
 

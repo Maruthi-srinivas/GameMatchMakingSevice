@@ -25,6 +25,7 @@ var (
 	ErrAlreadyInParty     = errors.New("player already in a party")
 	ErrMemberCannotLeave  = errors.New("party members cannot leave the queue independently")
 	ErrMemberCannotJoin   = errors.New("party members must be queued by the leader")
+	ErrStillQueued        = errors.New("player is still queued")
 )
 
 type EventPublisher interface {
@@ -152,6 +153,22 @@ func (s *Service) Leave(ctx context.Context, playerID uuid.UUID) (Status, error)
 		partyID = active.ID
 	}
 	return Status{PlayerID: playerID, Status: queue.StatusIdle, PartyID: partyID}, nil
+}
+
+func (s *Service) ReturnToLobby(ctx context.Context, playerID uuid.UUID) (Status, error) {
+	if _, err := s.players.Get(ctx, playerID); err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return Status{}, ErrPlayerNotFound
+		}
+		return Status{}, err
+	}
+	if err := s.queue.ReturnToLobby(ctx, playerID); err != nil {
+		if errors.Is(err, queue.ErrConflict) {
+			return Status{}, ErrStillQueued
+		}
+		return Status{}, err
+	}
+	return Status{PlayerID: playerID, Status: queue.StatusIdle}, nil
 }
 
 func (s *Service) Status(ctx context.Context, playerID uuid.UUID) (Status, error) {

@@ -36,6 +36,7 @@ export const matchmaking = {
     api("POST", "/matchmaking/join", { player_id: playerId, game_mode: gameMode, region }),
   leave: (playerId) => api("POST", "/matchmaking/leave", { player_id: playerId }),
   status: (playerId) => api("GET", `/matchmaking/status?player_id=${encodeURIComponent(playerId)}`),
+  returnToLobby: (playerId) => api("POST", "/matchmaking/return", { player_id: playerId }),
 };
 
 export const players = {

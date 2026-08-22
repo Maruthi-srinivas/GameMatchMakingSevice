@@ -182,6 +182,27 @@ end
 return 1
 `
 
+const returnLua = `
+local stateKey = KEYS[1]
+local entryKey = KEYS[2]
+
+local status = redis.call('HGET', stateKey, 'status')
+if not status then
+  return 'IDLE'
+end
+if status == 'QUEUED' then
+  return 'CONFLICT'
+end
+if status == 'MATCHED' then
+  redis.call('DEL', stateKey)
+  redis.call('DEL', entryKey)
+  return 'OK'
+end
+redis.call('DEL', stateKey)
+redis.call('DEL', entryKey)
+return 'IDLE'
+`
+
 const requeueLua = `
 local ttl = tonumber(ARGV[1])
 local i = 2

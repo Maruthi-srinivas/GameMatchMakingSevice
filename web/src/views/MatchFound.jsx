@@ -42,7 +42,7 @@ function TeamColumn({ team, youId, delay }) {
   );
 }
 
-export function MatchFound({ me, match, onBack }) {
+export function MatchFound({ me, match, returning, onReturn }) {
   const teams = match?.teams || [];
   const team1 = teams.find((t) => t.team === 1) || teams[0];
   const team2 = teams.find((t) => t.team === 2) || teams[1];
@@ -78,8 +78,8 @@ export function MatchFound({ me, match, onBack }) {
         <div className="vs-mark">VS</div>
         <TeamColumn team={team2} youId={me?.id} delay={280} />
       </div>
-      <button type="button" className="ghost-btn match-back" onClick={onBack}>
-        Back to roster
+      <button type="button" className="ghost-btn match-back" disabled={returning} onClick={onReturn}>
+        {returning ? "Returning…" : "Return to lobby"}
       </button>
     </div>
   );

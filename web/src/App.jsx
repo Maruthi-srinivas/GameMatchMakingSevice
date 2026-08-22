@@ -16,6 +16,7 @@ export default function App() {
   const [match, setMatch] = useState(null);
   const [toast, setToast] = useState(null);
   const [booted, setBooted] = useState(false);
+  const [returning, setReturning] = useState(false);
 
   const showError = useCallback((text) => {
     if (!text) return;
@@ -83,6 +84,20 @@ export default function App() {
     setMe(null);
   };
 
+  const returnToLobby = async () => {
+    if (!me || returning) return;
+    setReturning(true);
+    try {
+      await matchmaking.returnToLobby(me.id);
+      setMatch(null);
+      await refresh();
+    } catch (err) {
+      showError(err.message || "could not return to lobby");
+    } finally {
+      setReturning(false);
+    }
+  };
+
   const switchAgent = async () => {
     if (searching) await cancel();
     backToRoster();
@@ -106,7 +121,7 @@ export default function App() {
         </div>
       )}
       {match ? (
-        <MatchFound me={me} match={match} onBack={backToRoster} />
+        <MatchFound me={me} match={match} returning={returning} onReturn={returnToLobby} />
       ) : me ? (
         <>
           <Lobby

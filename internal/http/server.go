@@ -31,6 +31,7 @@ func New(svc *matchmaking.Service, hub *notification.Hub, bus *notification.Bus,
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("POST /matchmaking/join", s.join)
 	mux.HandleFunc("POST /matchmaking/leave", s.leave)
+	mux.HandleFunc("POST /matchmaking/return", s.returnToLobby)
 	mux.HandleFunc("GET /matchmaking/status", s.status)
 	mux.HandleFunc("GET /matches/{matchId}", s.getMatch)
 	mux.HandleFunc("GET /players/{playerId}", s.getPlayer)
@@ -106,6 +107,26 @@ func (s *Server) leave(w http.ResponseWriter, r *http.Request) {
 	}
 
 	st, err := s.svc.Leave(r.Context(), playerID)
+	if err != nil {
+		s.writeSvcError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toStatusResponse(st))
+}
+
+func (s *Server) returnToLobby(w http.ResponseWriter, r *http.Request) {
+	var body playerBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	playerID, err := uuid.Parse(strings.TrimSpace(body.PlayerID))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "player_id must be a UUID")
+		return
+	}
+
+	st, err := s.svc.ReturnToLobby(r.Context(), playerID)
 	if err != nil {
 		s.writeSvcError(w, err)
 		return
@@ -316,6 +337,8 @@ func (s *Server) writeSvcError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "not found")
 	case errors.Is(err, matchmaking.ErrConflict):
 		writeError(w, http.StatusConflict, "player already queued or matched")
+	case errors.Is(err, matchmaking.ErrStillQueued):
+		writeError(w, http.StatusConflict, "player is queued; use leave instead")
 	case errors.Is(err, matchmaking.ErrAlreadyInParty):
 		writeError(w, http.StatusConflict, "player already in a party")
 	case errors.Is(err, matchmaking.ErrPartyFull):

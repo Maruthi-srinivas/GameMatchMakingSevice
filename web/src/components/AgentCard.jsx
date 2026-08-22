@@ -16,17 +16,25 @@ export function AgentPortrait({ agent, size = "md" }) {
   );
 }
 
+function lockMessage(status) {
+  if (status === "MATCHED") return "This agent is in a match";
+  if (status === "QUEUED") return "This agent is in queue";
+  return "";
+}
+
 export function AgentCard({ agent, status, selected, locked, onSelect }) {
   const rank = rankFor(agent.rating);
   const ping = pingClass(agent.latency_ms);
   const state = (status || "IDLE").toLowerCase();
+  const tip = locked ? lockMessage(status) : "";
 
   return (
     <button
       type="button"
       className={`agent-card ${locked ? "is-locked" : ""} ${selected ? "is-selected" : ""}`}
       onClick={() => !locked && onSelect?.(agent)}
-      disabled={locked}
+      aria-disabled={locked ? "true" : undefined}
+      title={tip || undefined}
     >
       <AgentPortrait agent={agent} size="lg" />
       <div className="agent-card-body">
@@ -42,6 +50,7 @@ export function AgentCard({ agent, status, selected, locked, onSelect }) {
           <span className={`ping ping-${ping}`}>{agent.latency_ms}ms</span>
         </div>
       </div>
+      {tip && <span className="card-tooltip">{tip}</span>}
     </button>
   );
 }

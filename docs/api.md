@@ -88,7 +88,33 @@ Leave the queue. Allowed only from `QUEUED`. Idempotent if already `IDLE`.
 }
 ```
 
-- 409 if player is `MATCHED`
+- 409 if player is `MATCHED` (use `POST /matchmaking/return` instead)
+
+---
+
+## 3b. POST /matchmaking/return
+
+Release **only this player** from a live match back to `IDLE`. Other players in the same match stay `MATCHED`. Idempotent if already `IDLE`. Does not change the Postgres match row.
+
+**Body**
+
+```json
+{
+  "player_id": "00000000-0000-4000-8000-000000000001"
+}
+```
+
+**Response 200**
+
+```json
+{
+  "player_id": "00000000-0000-4000-8000-000000000001",
+  "status": "IDLE"
+}
+```
+
+- 404 if the player does not exist
+- 409 if the player is `QUEUED` (use `POST /matchmaking/leave`)
 
 ---
 
@@ -132,7 +158,7 @@ Matched:
 }
 ```
 
-Statuses: `IDLE` → `QUEUED` → `MATCHED`
+Statuses: `IDLE` → `QUEUED` → `MATCHED`. `POST /matchmaking/return` sends a `MATCHED` player back to `IDLE` without releasing the rest of the match.
 
 ```bash
 curl.exe -s "http://localhost:8080/matchmaking/status?player_id=00000000-0000-4000-8000-000000000001"
@@ -264,14 +290,15 @@ Response:
 | 1 | GET | `/healthz` | Liveness |
 | 2 | POST | `/matchmaking/join` | Enter queue (leader queues party) |
 | 3 | POST | `/matchmaking/leave` | Leave queue (leader leaves party) |
-| 4 | GET | `/matchmaking/status` | Poll state |
-| 5 | GET | `/players/{playerId}` | Player profile |
-| 6 | GET | `/matches/{matchId}` | Match + teams + quality + ping |
-| 7 | GET | `/ws/matchmaking` | Queue/match events |
-| 8 | POST | `/parties` | Create party |
-| 9 | GET | `/parties/{partyId}` | Party details |
-| 10 | POST | `/parties/{partyId}/members` | Add member |
-| 11 | DELETE | `/parties/{partyId}/members/{playerId}` | Remove member |
-| 12 | POST | `/parties/{partyId}/disband` | Disband party |
+| 4 | POST | `/matchmaking/return` | Leave match for this player only (`MATCHED` → `IDLE`) |
+| 5 | GET | `/matchmaking/status` | Poll state |
+| 6 | GET | `/players/{playerId}` | Player profile |
+| 7 | GET | `/matches/{matchId}` | Match + teams + quality + ping |
+| 8 | GET | `/ws/matchmaking` | Queue/match events |
+| 9 | POST | `/parties` | Create party |
+| 10 | GET | `/parties/{partyId}` | Party details |
+| 11 | POST | `/parties/{partyId}/members` | Add member |
+| 12 | DELETE | `/parties/{partyId}/members/{playerId}` | Remove member |
+| 13 | POST | `/parties/{partyId}/disband` | Disband party |
 
 Not in V5: accept, cancel, complete, game-server allocate, `SERVER_READY`, Kafka.

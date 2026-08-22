@@ -26,6 +26,7 @@ type Store struct {
 	leaveMany *redis.Script
 	claim     *redis.Script
 	requeue   *redis.Script
+	ret       *redis.Script
 }
 
 type State struct {
@@ -57,6 +58,7 @@ func New(rdb *redis.Client, ttl time.Duration) *Store {
 		leaveMany: redis.NewScript(leaveManyLua),
 		claim:     redis.NewScript(claimLua),
 		requeue:   redis.NewScript(requeueLua),
+		ret:       redis.NewScript(returnLua),
 	}
 }
 
@@ -177,6 +179,18 @@ func parseLeaveResult(res string) (string, error) {
 	default:
 		return "", fmt.Errorf("unexpected leave result %q", res)
 	}
+}
+
+func (s *Store) ReturnToLobby(ctx context.Context, playerID uuid.UUID) error {
+	res, err := s.ret.Run(ctx, s.rdb, []string{
+		stateKey(playerID),
+		entryKey(playerID),
+	}).Text()
+	if err != nil {
+		return fmt.Errorf("return script: %w", err)
+	}
+	_, err = parseLeaveResult(res)
+	return err
 }
 
 func (s *Store) Status(ctx context.Context, playerID uuid.UUID) (State, error) {
