@@ -12,6 +12,7 @@ import (
 	"bematchservice/internal/config"
 	httpapi "bematchservice/internal/http"
 	"bematchservice/internal/matchmaking"
+	"bematchservice/internal/notification"
 	"bematchservice/internal/queue"
 	"bematchservice/internal/repository"
 )
@@ -47,15 +48,22 @@ func run(log *slog.Logger) error {
 		return err
 	}
 
+	hub := notification.NewHub(log)
+	bus := notification.NewBus(rdb, log)
+	go hub.Run()
+	go bus.Subscribe(ctx, hub)
+
 	svc := matchmaking.NewService(
 		repository.NewPlayerRepo(pool),
 		repository.NewMatchRepo(pool),
+		repository.NewPartyRepo(pool),
 		q,
+		bus,
 	)
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           httpapi.New(svc, log),
+		Handler:           httpapi.New(svc, hub, bus, q, log),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

@@ -11,5 +11,6 @@ type Player struct {
 	Username  string
 	Rating    int
 	Region    string
+	LatencyMs int
 	CreatedAt time.Time
 }

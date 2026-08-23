@@ -9,3 +9,5 @@ bin
 .env
 .gitignore
 Makefile
+web/node_modules
+web/dist

@@ -22,12 +22,12 @@ func NewPlayerRepo(pool *pgxpool.Pool) *PlayerRepo {
 
 func (r *PlayerRepo) Get(ctx context.Context, id uuid.UUID) (player.Player, error) {
 	const q = `
-		SELECT id, username, rating, region, created_at
+		SELECT id, username, rating, region, latency_ms, created_at
 		FROM players
 		WHERE id = $1
 	`
 	var p player.Player
-	err := r.pool.QueryRow(ctx, q, id).Scan(&p.ID, &p.Username, &p.Rating, &p.Region, &p.CreatedAt)
+	err := r.pool.QueryRow(ctx, q, id).Scan(&p.ID, &p.Username, &p.Rating, &p.Region, &p.LatencyMs, &p.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return player.Player{}, ErrNotFound
 	}
