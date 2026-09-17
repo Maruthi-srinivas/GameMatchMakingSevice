@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { matches, matchmaking } from "./api/client.js";
+import { ApiError, matches, matchmaking } from "./api/client.js";
 import { getAgent } from "./data/roster.js";
 import { useParty } from "./hooks/useParty.js";
 import { useQueue } from "./hooks/useQueue.js";
@@ -17,6 +17,7 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [booted, setBooted] = useState(false);
   const [returning, setReturning] = useState(false);
+  const [accepting, setAccepting] = useState(false);
 
   const showError = useCallback((text) => {
     if (!text) return;
@@ -74,6 +75,27 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!match?.id) return undefined;
+    const terminal = match.status === "COMPLETED" || match.status === "CANCELLED";
+    let stopped = false;
+    const poll = async () => {
+      try {
+        const next = await matches.get(match.id);
+        if (!stopped) setMatch(next);
+      } catch {
+        /* keep board */
+      }
+    };
+    poll();
+    if (terminal) return undefined;
+    const timer = window.setInterval(poll, 800);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [match?.id, match?.status]);
+
   const selectAgent = (agent) => {
     sessionStorage.setItem(SESSION_KEY, agent.id);
     setMatch(null);
@@ -91,10 +113,40 @@ export default function App() {
     setReturning(true);
     try {
       await matchmaking.returnToLobby(me.id);
-      setMatch(null);
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 409)) {
+        showError(err.message || "could not return to lobby");
+        setReturning(false);
+        return;
+      }
+    }
+    setMatch(null);
+    await refresh();
+    setReturning(false);
+  };
+
+  const acceptMatch = async () => {
+    if (!me || !match?.id || accepting) return;
+    setAccepting(true);
+    try {
+      const next = await matches.accept(match.id, me.id);
+      setMatch(next);
+    } catch (err) {
+      showError(err.message || "could not ready up");
+    } finally {
+      setAccepting(false);
+    }
+  };
+
+  const cancelMatch = async () => {
+    if (!me || !match?.id || returning) return;
+    setReturning(true);
+    try {
+      const next = await matches.cancel(match.id, me.id);
+      setMatch(next);
       await refresh();
     } catch (err) {
-      showError(err.message || "could not return to lobby");
+      showError(err.message || "could not cancel match");
     } finally {
       setReturning(false);
     }
@@ -123,7 +175,15 @@ export default function App() {
         </div>
       )}
       {match ? (
-        <MatchFound me={me} match={match} returning={returning} onReturn={returnToLobby} />
+        <MatchFound
+          me={me}
+          match={match}
+          returning={returning}
+          accepting={accepting}
+          onReturn={returnToLobby}
+          onAccept={acceptMatch}
+          onCancel={cancelMatch}
+        />
       ) : me ? (
         <>
           <Lobby

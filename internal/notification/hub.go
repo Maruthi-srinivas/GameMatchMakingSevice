@@ -25,6 +25,9 @@ type Hub struct {
 	unregister chan *client
 	outbound   chan []byte
 	log        *slog.Logger
+	seenMu     sync.Mutex
+	seen       map[string]struct{}
+	seenOrder  []string
 }
 
 func NewHub(log *slog.Logger) *Hub {
@@ -34,6 +37,7 @@ func NewHub(log *slog.Logger) *Hub {
 		unregister: make(chan *client),
 		outbound:   make(chan []byte, 64),
 		log:        log,
+		seen:       make(map[string]struct{}),
 	}
 }
 
@@ -81,7 +85,23 @@ func (h *Hub) Unregister(c *client) {
 	h.unregister <- c
 }
 
+func (h *Hub) Count() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	n := 0
+	for _, conns := range h.clients {
+		n += len(conns)
+	}
+	return n
+}
+
 func (h *Hub) Dispatch(ev Event) {
+	if ev.EventID != "" && h.seenEvent(ev.EventID) {
+		return
+	}
 	payload, err := json.Marshal(ev)
 	if err != nil {
 		h.log.Error("marshal event", "err", err)
@@ -102,6 +122,22 @@ func (h *Hub) Dispatch(ev Event) {
 			}
 		}
 	}
+}
+
+func (h *Hub) seenEvent(id string) bool {
+	h.seenMu.Lock()
+	defer h.seenMu.Unlock()
+	if _, ok := h.seen[id]; ok {
+		return true
+	}
+	h.seen[id] = struct{}{}
+	h.seenOrder = append(h.seenOrder, id)
+	if len(h.seenOrder) > 4096 {
+		old := h.seenOrder[0]
+		h.seenOrder = h.seenOrder[1:]
+		delete(h.seen, old)
+	}
+	return false
 }
 
 func (h *Hub) writePump(c *client) {

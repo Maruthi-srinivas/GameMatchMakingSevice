@@ -1,0 +1,73 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.x"
+      - name: Tidy
+        run: go mod tidy
+      - name: Format
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./...
+
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build backend
+        run: docker build -f docker/backend/Dockerfile -t bematch-backend:ci .
+      - name: Build frontend
+        run: docker build -f docker/frontend/Dockerfile -t bematch-frontend:ci .
+      - name: Build migrations
+        run: docker build -f docker/migrations/Dockerfile -t bematch-migrations:ci .
+
+  migrate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: matchmaking
+          POSTGRES_PASSWORD: matchmaking
+          POSTGRES_DB: matchmaking
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U matchmaking -d matchmaking"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build migrations image
+        run: docker build -f docker/migrations/Dockerfile -t bematch-migrations:ci .
+      - name: Migrate up
+        run: >
+          docker run --rm --network host bematch-migrations:ci
+          -path=/migrations
+          -database postgres://matchmaking:matchmaking@127.0.0.1:5432/matchmaking?sslmode=disable
+          up
+      - name: Migrate down 1
+        run: >
+          docker run --rm --network host bematch-migrations:ci
+          -path=/migrations
+          -database postgres://matchmaking:matchmaking@127.0.0.1:5432/matchmaking?sslmode=disable
+          down 1
+      - name: Migrate up again
+        run: >
+          docker run --rm --network host bematch-migrations:ci
+          -path=/migrations
+          -database postgres://matchmaking:matchmaking@127.0.0.1:5432/matchmaking?sslmode=disable
+          up

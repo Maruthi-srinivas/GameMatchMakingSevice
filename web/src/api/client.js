@@ -45,6 +45,10 @@ export const players = {
 
 export const matches = {
   get: (matchId) => api("GET", `/matches/${matchId}`),
+  accept: (matchId, playerId) => api("POST", `/matches/${matchId}/accept`, { player_id: playerId }),
+  cancel: (matchId, playerId) => api("POST", `/matches/${matchId}/cancel`, { player_id: playerId }),
+  complete: (matchId, winnerTeam) =>
+    api("POST", `/matches/${matchId}/complete`, winnerTeam ? { winner_team: winnerTeam } : {}),
 };
 
 export const parties = {

@@ -1,0 +1,141 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: allocator
+  namespace: matchmaking
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: allocator
+  template:
+    metadata:
+      labels:
+        app: allocator
+    spec:
+      containers:
+        - name: allocator
+          image: bematch-backend:local
+          imagePullPolicy: Never
+          command: ["/app/allocator"]
+          envFrom:
+            - configMapRef:
+                name: matchmaking-config
+          env:
+            - name: HTTP_ADDR
+              value: ":8081"
+            - name: OTEL_SERVICE_NAME
+              value: allocator
+          ports:
+            - containerPort: 8081
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: allocator
+  namespace: matchmaking
+spec:
+  selector:
+    app: allocator
+  ports:
+    - port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: matchmaking
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+        - name: api
+          image: bematch-backend:local
+          imagePullPolicy: Never
+          command: ["/app/api"]
+          envFrom:
+            - configMapRef:
+                name: matchmaking-config
+          env:
+            - name: OTEL_SERVICE_NAME
+              value: api
+          ports:
+            - containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: matchmaking
+spec:
+  type: NodePort
+  selector:
+    app: api
+  ports:
+    - port: 8080
+      targetPort: 8080
+      nodePort: 30080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: matchmaking
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+    spec:
+      containers:
+        - name: frontend
+          image: bematch-frontend:local
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: matchmaking
+spec:
+  type: NodePort
+  selector:
+    app: frontend
+  ports:
+    - port: 80
+      targetPort: 80
+      nodePort: 30000

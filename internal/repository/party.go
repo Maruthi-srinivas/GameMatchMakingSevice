@@ -168,3 +168,17 @@ func (r *PartyRepo) SetStatusMany(ctx context.Context, ids []uuid.UUID, status s
 	}
 	return nil
 }
+
+func (r *PartyRepo) SetMatchedLeaders(ctx context.Context, playerIDs []uuid.UUID, status string) error {
+	if len(playerIDs) == 0 {
+		return nil
+	}
+	_, err := r.pool.Exec(ctx, `
+		UPDATE parties SET status = $2
+		WHERE status = $3 AND leader_id = ANY($1)
+	`, playerIDs, status, party.StatusMatched)
+	if err != nil {
+		return fmt.Errorf("set matched leaders: %w", err)
+	}
+	return nil
+}

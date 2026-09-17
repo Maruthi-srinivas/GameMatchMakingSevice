@@ -27,6 +27,14 @@ type Config struct {
 	LatencyWeight      int
 	WorkerID           string
 	ClaimLease         time.Duration
+	AllocatorURL       string
+	AllocFailRate      float64
+	AcceptTimeout      time.Duration
+	MatchDuration      time.Duration
+	RatingWinDelta     int
+	MetricsAddr        string
+	OTELEndpoint       string
+	OTELService        string
 }
 
 type QueueRef struct {
@@ -87,6 +95,22 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	acceptMS, err := envInt("ACCEPT_TIMEOUT_MS", 15000)
+	if err != nil {
+		return Config{}, err
+	}
+	matchMS, err := envInt("MATCH_DURATION_MS", 8000)
+	if err != nil {
+		return Config{}, err
+	}
+	delta, err := envInt("RATING_WIN_DELTA", 25)
+	if err != nil {
+		return Config{}, err
+	}
+	failRate, err := envFloat("ALLOC_FAIL_RATE", 0)
+	if err != nil {
+		return Config{}, err
+	}
 
 	workerID := env("WORKER_ID", "")
 	if workerID == "" {
@@ -120,6 +144,14 @@ func Load() (Config, error) {
 		LatencyWeight:      latWeight,
 		WorkerID:           workerID,
 		ClaimLease:         time.Duration(claimMS) * time.Millisecond,
+		AllocatorURL:       env("ALLOCATOR_URL", "http://allocator:8081"),
+		AllocFailRate:      failRate,
+		AcceptTimeout:      time.Duration(acceptMS) * time.Millisecond,
+		MatchDuration:      time.Duration(matchMS) * time.Millisecond,
+		RatingWinDelta:     delta,
+		MetricsAddr:        env("METRICS_ADDR", ""),
+		OTELEndpoint:       env("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
+		OTELService:        env("OTEL_SERVICE_NAME", ""),
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")
@@ -146,6 +178,18 @@ func envInt(key string, fallback int) (int, error) {
 		return fallback, nil
 	}
 	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", key, err)
+	}
+	return n, nil
+}
+
+func envFloat(key string, fallback float64) (float64, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	n, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
 		return 0, fmt.Errorf("invalid %s: %w", key, err)
 	}

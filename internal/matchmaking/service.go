@@ -3,6 +3,7 @@ package matchmaking
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -27,6 +28,8 @@ var (
 	ErrMemberCannotJoin    = errors.New("party members must be queued by the leader")
 	ErrStillQueued         = errors.New("player is still queued")
 	ErrIdempotencyConflict = errors.New("idempotency key reused with a different request")
+	ErrNotInMatch          = errors.New("player is not in this match")
+	ErrMatchNotReady       = errors.New("match is not in a state for this action")
 )
 
 type EventPublisher interface {
@@ -39,19 +42,26 @@ type Service struct {
 	parties *repository.PartyRepo
 	queue   *queue.Store
 	bus     EventPublisher
+	life    *Lifecycle
 }
 
-func NewService(players *repository.PlayerRepo, matches *repository.MatchRepo, parties *repository.PartyRepo, q *queue.Store, bus EventPublisher) *Service {
-	return &Service{players: players, matches: matches, parties: parties, queue: q, bus: bus}
+func NewService(players *repository.PlayerRepo, matches *repository.MatchRepo, parties *repository.PartyRepo, q *queue.Store, bus EventPublisher, life *Lifecycle) *Service {
+	return &Service{players: players, matches: matches, parties: parties, queue: q, bus: bus, life: life}
 }
 
 type Status struct {
-	PlayerID uuid.UUID
-	Status   string
-	Mode     string
-	Region   string
-	MatchID  uuid.UUID
-	PartyID  uuid.UUID
+	PlayerID         uuid.UUID
+	Status           string
+	Mode             string
+	Region           string
+	MatchID          uuid.UUID
+	PartyID          uuid.UUID
+	MatchStatus      string
+	ServerID         string
+	ServerHost       string
+	ServerPort       int
+	ConnectionToken  string
+	AcceptDeadlineAt *time.Time
 }
 
 func (s *Service) Join(ctx context.Context, playerID uuid.UUID, mode, region string) (Status, error) {
@@ -197,6 +207,16 @@ func (s *Service) Status(ctx context.Context, playerID uuid.UUID) (Status, error
 			out.PartyID = p.ID
 		}
 	}
+	if out.MatchID != uuid.Nil {
+		if m, err := s.matches.Get(ctx, out.MatchID); err == nil {
+			out.MatchStatus = m.Status
+			out.ServerID = m.ServerID
+			out.ServerHost = m.ServerHost
+			out.ServerPort = m.ServerPort
+			out.ConnectionToken = m.ConnectionToken
+			out.AcceptDeadlineAt = m.AcceptDeadlineAt
+		}
+	}
 	return out, nil
 }
 
@@ -220,6 +240,33 @@ func (s *Service) GetMatch(ctx context.Context, matchID uuid.UUID) (match.Match,
 		return match.Match{}, err
 	}
 	return m, nil
+}
+
+func (s *Service) AcceptMatch(ctx context.Context, matchID, playerID uuid.UUID) (match.Match, error) {
+	if _, err := s.players.Get(ctx, playerID); err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return match.Match{}, ErrPlayerNotFound
+		}
+		return match.Match{}, err
+	}
+	if s.life == nil {
+		return match.Match{}, ErrConflict
+	}
+	return s.life.Accept(ctx, matchID, playerID)
+}
+
+func (s *Service) CancelMatch(ctx context.Context, matchID, playerID uuid.UUID) (match.Match, error) {
+	if s.life == nil {
+		return match.Match{}, ErrConflict
+	}
+	return s.life.CancelByPlayer(ctx, matchID, playerID)
+}
+
+func (s *Service) CompleteMatch(ctx context.Context, matchID uuid.UUID, winnerTeam int) (match.Match, error) {
+	if s.life == nil {
+		return match.Match{}, ErrConflict
+	}
+	return s.life.CompleteByRequest(ctx, matchID, winnerTeam)
 }
 
 func (s *Service) CreateParty(ctx context.Context, leaderID uuid.UUID) (party.Party, error) {

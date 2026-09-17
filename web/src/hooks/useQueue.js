@@ -4,6 +4,11 @@ import { connectMatchmaking } from "../api/ws.js";
 import { GAME_MODE, MATCH_SIZE, ROSTER } from "../data/roster.js";
 import { pickFillers } from "../lib/fill.js";
 
+async function leaveFillers(ids) {
+  if (!ids?.length) return;
+  await Promise.allSettled(ids.map((id) => matchmaking.leave(id)));
+}
+
 export function useQueue(me, party, { refreshStatuses, onError, onMatch } = {}) {
   const [searching, setSearching] = useState(false);
   const [startedAt, setStartedAt] = useState(0);
@@ -11,6 +16,7 @@ export function useQueue(me, party, { refreshStatuses, onError, onMatch } = {}) 
   const [fillers, setFillers] = useState([]);
 
   const fillersRef = useRef([]);
+  const pendingAcceptRef = useRef([]);
   const searchingRef = useRef(false);
   const onErrorRef = useRef(onError);
   const onMatchRef = useRef(onMatch);
@@ -30,9 +36,14 @@ export function useQueue(me, party, { refreshStatuses, onError, onMatch } = {}) 
     searchingRef.current = searching;
   }, [searching]);
 
-  const leaveFillers = useCallback(async (ids) => {
-    await Promise.allSettled(ids.map((id) => matchmaking.leave(id)));
-  }, []);
+  const autoAccept = async (matchId, ids) => {
+    if (!matchId || !ids?.length) return;
+    await Promise.allSettled(ids.map((id) => matches.accept(matchId, id)));
+  };
+
+  const rememberAutoAccept = (ids) => {
+    pendingAcceptRef.current = [...new Set((ids || []).filter(Boolean))];
+  };
 
   const cancel = useCallback(async () => {
     const extra = fillersRef.current;
@@ -51,7 +62,7 @@ export function useQueue(me, party, { refreshStatuses, onError, onMatch } = {}) 
       }
     }
     await leaveFillers(extra);
-  }, [me, leaveFillers]);
+  }, [me]);
 
   const findMatch = useCallback(async () => {
     if (!me || searchingRef.current) return;
@@ -131,16 +142,26 @@ export function useQueue(me, party, { refreshStatuses, onError, onMatch } = {}) 
         if (event.type === "MATCH_FOUND" && event.match_id) {
           searchingRef.current = false;
           setSearching(false);
+          const extra = fillersRef.current.slice();
+          const partyIds = (partyRef.current?.members || [])
+            .map((member) => member.player_id)
+            .filter((id) => id && id !== me.id);
+          rememberAutoAccept([...extra, ...partyIds]);
           setFillers([]);
           fillersRef.current = [];
           try {
             const match = await matches.get(event.match_id);
             onMatchRef.current?.(match);
+            if (match.status === "READY") {
+              await autoAccept(event.match_id, pendingAcceptRef.current);
+              pendingAcceptRef.current = [];
+            }
           } catch {
             onMatchRef.current?.({
               id: event.match_id,
               game_mode: event.game_mode,
               region: event.region,
+              status: "MATCHED",
               quality_score: event.quality_score,
               avg_latency_ms: event.avg_latency_ms,
               latency_spread: event.latency_spread,
@@ -149,6 +170,35 @@ export function useQueue(me, party, { refreshStatuses, onError, onMatch } = {}) 
                 players: team.players || [],
               })),
             });
+          }
+        }
+        if (event.type === "SERVER_READY" && event.match_id) {
+          const pending = pendingAcceptRef.current;
+          pendingAcceptRef.current = [];
+          await autoAccept(event.match_id, pending);
+          try {
+            const match = await matches.get(event.match_id);
+            onMatchRef.current?.(match);
+          } catch {
+            /* status poll fills in */
+          }
+        }
+        if ((event.type === "MATCH_CANCELLED" || event.type === "REQUEUED") && event.match_id) {
+          searchingRef.current = false;
+          setSearching(false);
+          try {
+            const match = await matches.get(event.match_id);
+            onMatchRef.current?.(match);
+          } catch {
+            onMatchRef.current?.(null);
+          }
+        }
+        if (event.type === "MATCH_COMPLETED" && event.match_id) {
+          try {
+            const match = await matches.get(event.match_id);
+            onMatchRef.current?.(match);
+          } catch {
+            /* keep current board */
           }
         }
       },
@@ -165,10 +215,19 @@ export function useQueue(me, party, { refreshStatuses, onError, onMatch } = {}) 
         if (status.status === "MATCHED" && status.match_id) {
           searchingRef.current = false;
           setSearching(false);
+          const extra = fillersRef.current.slice();
+          const partyIds = (partyRef.current?.members || [])
+            .map((member) => member.player_id)
+            .filter((id) => id && id !== me.id);
+          rememberAutoAccept([...extra, ...partyIds]);
           setFillers([]);
           fillersRef.current = [];
           const match = await matches.get(status.match_id);
           if (!cancelled) onMatchRef.current?.(match);
+          if (match.status === "READY") {
+            await autoAccept(status.match_id, pendingAcceptRef.current);
+            pendingAcceptRef.current = [];
+          }
         }
       } catch {
         /* keep overlay */

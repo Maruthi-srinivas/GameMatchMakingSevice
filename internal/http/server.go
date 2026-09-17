@@ -12,30 +12,37 @@ import (
 
 	"github.com/google/uuid"
 
+	"bematchservice/internal/match"
 	"bematchservice/internal/matchmaking"
 	"bematchservice/internal/notification"
+	"bematchservice/internal/obs"
 	"bematchservice/internal/party"
 	"bematchservice/internal/queue"
 	"bematchservice/internal/repository"
 )
 
 type Server struct {
-	svc *matchmaking.Service
-	hub *notification.Hub
-	bus *notification.Bus
-	q   *queue.Store
-	log *slog.Logger
+	svc   *matchmaking.Service
+	hub   *notification.Hub
+	bus   *notification.Bus
+	q     *queue.Store
+	log   *slog.Logger
 }
 
-func New(svc *matchmaking.Service, hub *notification.Hub, bus *notification.Bus, q *queue.Store, log *slog.Logger) http.Handler {
+func New(svc *matchmaking.Service, hub *notification.Hub, bus *notification.Bus, q *queue.Store, ready obs.Pingers, log *slog.Logger) http.Handler {
 	s := &Server{svc: svc, hub: hub, bus: bus, q: q, log: log}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.healthz)
+	mux.HandleFunc("GET /readyz", obs.ReadyHandler(ready))
+	mux.Handle("GET /metrics", obs.MetricsHandler())
 	mux.HandleFunc("POST /matchmaking/join", s.join)
 	mux.HandleFunc("POST /matchmaking/leave", s.leave)
 	mux.HandleFunc("POST /matchmaking/return", s.returnToLobby)
 	mux.HandleFunc("GET /matchmaking/status", s.status)
 	mux.HandleFunc("GET /matches/{matchId}", s.getMatch)
+	mux.HandleFunc("POST /matches/{matchId}/accept", s.acceptMatch)
+	mux.HandleFunc("POST /matches/{matchId}/cancel", s.cancelMatch)
+	mux.HandleFunc("POST /matches/{matchId}/complete", s.completeMatch)
 	mux.HandleFunc("GET /players/{playerId}", s.getPlayer)
 	mux.HandleFunc("GET /ws/matchmaking", s.wsMatchmaking)
 	mux.HandleFunc("POST /parties", s.createParty)
@@ -43,7 +50,7 @@ func New(svc *matchmaking.Service, hub *notification.Hub, bus *notification.Bus,
 	mux.HandleFunc("POST /parties/{partyId}/members", s.addPartyMember)
 	mux.HandleFunc("DELETE /parties/{partyId}/members/{playerId}", s.removePartyMember)
 	mux.HandleFunc("POST /parties/{partyId}/disband", s.disbandParty)
-	return withLog(log, mux)
+	return obs.WrapHTTP("api", log, mux)
 }
 
 type playerBody struct {
@@ -54,12 +61,18 @@ type playerBody struct {
 }
 
 type statusResponse struct {
-	PlayerID string `json:"player_id"`
-	Status   string `json:"status"`
-	GameMode string `json:"game_mode,omitempty"`
-	Region   string `json:"region,omitempty"`
-	MatchID  string `json:"match_id,omitempty"`
-	PartyID  string `json:"party_id,omitempty"`
+	PlayerID         string `json:"player_id"`
+	Status           string `json:"status"`
+	GameMode         string `json:"game_mode,omitempty"`
+	Region           string `json:"region,omitempty"`
+	MatchID          string `json:"match_id,omitempty"`
+	PartyID          string `json:"party_id,omitempty"`
+	MatchStatus      string `json:"match_status,omitempty"`
+	ServerID         string `json:"server_id,omitempty"`
+	ServerHost       string `json:"server_host,omitempty"`
+	ServerPort       int    `json:"server_port,omitempty"`
+	ConnectionToken  string `json:"connection_token,omitempty"`
+	AcceptDeadlineAt string `json:"accept_deadline_at,omitempty"`
 }
 
 type errorResponse struct {
@@ -186,45 +199,76 @@ func (s *Server) getMatch(w http.ResponseWriter, r *http.Request) {
 		s.writeSvcError(w, err)
 		return
 	}
+	writeJSON(w, http.StatusOK, matchJSON(m))
+}
 
-	teams := map[int][]map[string]any{
-		1: {},
-		2: {},
+func (s *Server) acceptMatch(w http.ResponseWriter, r *http.Request) {
+	matchID, err := uuid.Parse(r.PathValue("matchId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "matchId must be a UUID")
+		return
 	}
-	sum := map[int]int{1: 0, 2: 0}
-	for _, p := range m.Players {
-		entry := map[string]any{
-			"player_id":       p.PlayerID.String(),
-			"username":        p.Username,
-			"rating_at_match": p.RatingAtMatch,
-		}
-		teams[p.Team] = append(teams[p.Team], entry)
-		sum[p.Team] += p.RatingAtMatch
+	var body playerBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
 	}
-	avg := func(team int) int {
-		n := len(teams[team])
-		if n == 0 {
-			return 0
-		}
-		return sum[team] / n
+	playerID, err := uuid.Parse(strings.TrimSpace(body.PlayerID))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "player_id must be a UUID")
+		return
 	}
+	m, err := s.svc.AcceptMatch(r.Context(), matchID, playerID)
+	if err != nil {
+		s.writeSvcError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, matchJSON(m))
+}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":             m.ID.String(),
-		"game_mode":      m.GameMode,
-		"region":         m.Region,
-		"status":         m.Status,
-		"quality_score":  m.QualityScore,
-		"rating_spread":  m.RatingSpread,
-		"team_delta":     m.TeamDelta,
-		"avg_latency_ms": m.AvgLatencyMs,
-		"latency_spread": m.LatencySpread,
-		"created_at":     m.CreatedAt.UTC().Format(time.RFC3339Nano),
-		"teams": []map[string]any{
-			{"team": 1, "avg_rating": avg(1), "players": teams[1]},
-			{"team": 2, "avg_rating": avg(2), "players": teams[2]},
-		},
-	})
+func (s *Server) cancelMatch(w http.ResponseWriter, r *http.Request) {
+	matchID, err := uuid.Parse(r.PathValue("matchId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "matchId must be a UUID")
+		return
+	}
+	var body playerBody
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	playerID, err := uuid.Parse(strings.TrimSpace(body.PlayerID))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "player_id must be a UUID")
+		return
+	}
+	m, err := s.svc.CancelMatch(r.Context(), matchID, playerID)
+	if err != nil {
+		s.writeSvcError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, matchJSON(m))
+}
+
+func (s *Server) completeMatch(w http.ResponseWriter, r *http.Request) {
+	matchID, err := uuid.Parse(r.PathValue("matchId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "matchId must be a UUID")
+		return
+	}
+	var body struct {
+		WinnerTeam int `json:"winner_team"`
+	}
+	if err := decodeJSON(r, &body); err != nil && err.Error() != "empty body" {
+		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	m, err := s.svc.CompleteMatch(r.Context(), matchID, body.WinnerTeam)
+	if err != nil {
+		s.writeSvcError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, matchJSON(m))
 }
 
 func (s *Server) createParty(w http.ResponseWriter, r *http.Request) {
@@ -344,8 +388,10 @@ func (s *Server) svcStatus(err error) (int, any) {
 	switch {
 	case errors.Is(err, matchmaking.ErrPlayerNotFound), errors.Is(err, matchmaking.ErrPartyNotFound), errors.Is(err, repository.ErrNotFound):
 		return http.StatusNotFound, errorResponse{Error: "not found"}
-	case errors.Is(err, matchmaking.ErrConflict):
-		return http.StatusConflict, errorResponse{Error: "player already queued or matched"}
+	case errors.Is(err, matchmaking.ErrConflict), errors.Is(err, matchmaking.ErrMatchNotReady), errors.Is(err, repository.ErrConflict):
+		return http.StatusConflict, errorResponse{Error: err.Error()}
+	case errors.Is(err, matchmaking.ErrNotInMatch):
+		return http.StatusNotFound, errorResponse{Error: "player is not in this match"}
 	case errors.Is(err, matchmaking.ErrIdempotencyConflict):
 		return http.StatusConflict, errorResponse{Error: "idempotency key reused with a different request"}
 	case errors.Is(err, matchmaking.ErrStillQueued):
@@ -434,7 +480,89 @@ func toStatusResponse(st matchmaking.Status) statusResponse {
 	if st.PartyID != uuid.Nil {
 		resp.PartyID = st.PartyID.String()
 	}
+	resp.MatchStatus = st.MatchStatus
+	resp.ServerID = st.ServerID
+	resp.ServerHost = st.ServerHost
+	resp.ServerPort = st.ServerPort
+	resp.ConnectionToken = st.ConnectionToken
+	if st.AcceptDeadlineAt != nil {
+		resp.AcceptDeadlineAt = st.AcceptDeadlineAt.UTC().Format(time.RFC3339Nano)
+	}
 	return resp
+}
+
+func matchJSON(m match.Match) map[string]any {
+	teams := map[int][]map[string]any{1: {}, 2: {}}
+	sum := map[int]int{1: 0, 2: 0}
+	for _, p := range m.Players {
+		entry := map[string]any{
+			"player_id":       p.PlayerID.String(),
+			"username":        p.Username,
+			"rating_at_match": p.RatingAtMatch,
+			"accepted":        p.Accepted,
+		}
+		teams[p.Team] = append(teams[p.Team], entry)
+		sum[p.Team] += p.RatingAtMatch
+	}
+	avg := func(team int) int {
+		n := len(teams[team])
+		if n == 0 {
+			return 0
+		}
+		return sum[team] / n
+	}
+	changes := make([]map[string]any, 0, len(m.RatingChanges))
+	for _, c := range m.RatingChanges {
+		changes = append(changes, map[string]any{
+			"player_id":     c.PlayerID.String(),
+			"rating_before": c.RatingBefore,
+			"rating_after":  c.RatingAfter,
+		})
+	}
+	out := map[string]any{
+		"id":             m.ID.String(),
+		"game_mode":      m.GameMode,
+		"region":         m.Region,
+		"status":         m.Status,
+		"quality_score":  m.QualityScore,
+		"rating_spread":  m.RatingSpread,
+		"team_delta":     m.TeamDelta,
+		"avg_latency_ms": m.AvgLatencyMs,
+		"latency_spread": m.LatencySpread,
+		"created_at":     m.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"teams": []map[string]any{
+			{"team": 1, "avg_rating": avg(1), "players": teams[1]},
+			{"team": 2, "avg_rating": avg(2), "players": teams[2]},
+		},
+	}
+	if m.ServerID != "" {
+		out["server"] = map[string]any{
+			"id":    m.ServerID,
+			"host":  m.ServerHost,
+			"port":  m.ServerPort,
+			"token": m.ConnectionToken,
+		}
+		out["server_id"] = m.ServerID
+		out["server_host"] = m.ServerHost
+		out["server_port"] = m.ServerPort
+		out["connection_token"] = m.ConnectionToken
+	}
+	if m.AcceptDeadlineAt != nil {
+		out["accept_deadline_at"] = m.AcceptDeadlineAt.UTC().Format(time.RFC3339Nano)
+	}
+	if m.StartedAt != nil {
+		out["started_at"] = m.StartedAt.UTC().Format(time.RFC3339Nano)
+	}
+	if m.CompletedAt != nil {
+		out["completed_at"] = m.CompletedAt.UTC().Format(time.RFC3339Nano)
+	}
+	if m.WinnerTeam != 0 {
+		out["winner_team"] = m.WinnerTeam
+	}
+	if len(changes) > 0 {
+		out["rating_changes"] = changes
+	}
+	return out
 }
 
 func partyJSON(p party.Party) map[string]any {
@@ -488,16 +616,4 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, errorResponse{Error: msg})
-}
-
-func withLog(log *slog.Logger, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		next.ServeHTTP(w, r)
-		log.Info("http",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"duration_ms", time.Since(start).Milliseconds(),
-		)
-	})
 }

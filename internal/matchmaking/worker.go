@@ -10,7 +10,7 @@ import (
 
 	"bematchservice/internal/config"
 	"bematchservice/internal/match"
-	"bematchservice/internal/notification"
+	"bematchservice/internal/obs"
 	"bematchservice/internal/party"
 	"bematchservice/internal/queue"
 	"bematchservice/internal/repository"
@@ -20,7 +20,7 @@ type Worker struct {
 	queue      *queue.Store
 	matches    *repository.MatchRepo
 	parties    *repository.PartyRepo
-	bus        EventPublisher
+	life       *Lifecycle
 	queues     []config.QueueRef
 	window     int
 	tick       time.Duration
@@ -30,7 +30,7 @@ type Worker struct {
 	log        *slog.Logger
 }
 
-func NewWorker(q *queue.Store, matches *repository.MatchRepo, parties *repository.PartyRepo, bus EventPublisher, cfg config.Config, log *slog.Logger) *Worker {
+func NewWorker(q *queue.Store, matches *repository.MatchRepo, parties *repository.PartyRepo, life *Lifecycle, cfg config.Config, log *slog.Logger) *Worker {
 	window := cfg.CandidateWindow
 	if window < MatchSize {
 		window = MatchSize
@@ -47,7 +47,7 @@ func NewWorker(q *queue.Store, matches *repository.MatchRepo, parties *repositor
 		queue:   q,
 		matches: matches,
 		parties: parties,
-		bus:     bus,
+		life:    life,
 		queues:  cfg.Queues,
 		window:  window,
 		tick:    cfg.WorkerTick,
@@ -94,8 +94,17 @@ func (w *Worker) Run(ctx context.Context) error {
 }
 
 func (w *Worker) tickOnce(ctx context.Context) error {
+	start := time.Now()
+	defer func() {
+		obs.WorkerTick.Observe(time.Since(start).Seconds())
+	}()
 	if _, err := w.queue.SweepExpired(ctx, time.Now()); err != nil {
 		return err
+	}
+	if w.life != nil {
+		if err := w.life.Tick(ctx); err != nil {
+			w.log.Error("lifecycle tick failed", "err", err)
+		}
 	}
 	for _, q := range w.queues {
 		if err := w.processQueue(ctx, q.Mode, q.Region); err != nil {
@@ -146,8 +155,15 @@ func (w *Worker) processQueue(ctx context.Context, mode, region string) error {
 		ids = append(ids, a.PlayerID)
 	}
 
-	if err := w.queue.Claim(ctx, matchID, mode, region, ids, token, w.workerID, w.claimLease); err != nil {
+	ctx, span := obs.Tracer().Start(ctx, "matchmaking.processQueue")
+	defer span.End()
+
+	claimCtx, claimSpan := obs.Tracer().Start(ctx, "matchmaking.claim")
+	err = w.queue.Claim(claimCtx, matchID, mode, region, ids, token, w.workerID, w.claimLease)
+	claimSpan.End()
+	if err != nil {
 		if errors.Is(err, queue.ErrClaimFailed) {
+			obs.ClaimFailures.Inc()
 			w.log.Info("claim lost, will retry", "mode", mode, "region", region, "worker", w.workerID)
 			return nil
 		}
@@ -177,7 +193,18 @@ func (w *Worker) processQueue(ctx context.Context, mode, region string) error {
 		})
 	}
 
-	if err := w.matches.Create(ctx, m, players); err != nil {
+	persistCtx, persistSpan := obs.Tracer().Start(ctx, "matchmaking.persist")
+	err = w.matches.Create(persistCtx, m, players, outboxEvent(matchFoundEvent(match.Match{
+		ID:            matchID,
+		GameMode:      mode,
+		Region:        region,
+		QualityScore:  quality.Score,
+		AvgLatencyMs:  quality.AvgLatency,
+		LatencySpread: quality.LatencySpread,
+		Players:       matchPlayersFromAssignments(assignments),
+	})))
+	persistSpan.End()
+	if err != nil {
 		w.log.Error("persist match failed, releasing claim", "match_id", matchID, "err", err)
 		if relErr := w.queue.Release(ctx, matchID, token); relErr != nil {
 			return errors.Join(err, relErr)
@@ -185,18 +212,28 @@ func (w *Worker) processQueue(ctx context.Context, mode, region string) error {
 		return err
 	}
 
-	if err := w.queue.Commit(ctx, matchID, token); err != nil {
+	commitCtx, commitSpan := obs.Tracer().Start(ctx, "matchmaking.commit")
+	err = w.queue.Commit(commitCtx, matchID, token)
+	commitSpan.End()
+	if err != nil {
 		w.log.Error("commit claim failed", "match_id", matchID, "err", err)
 		return err
 	}
 
+	obs.MatchesCreated.WithLabelValues(region).Inc()
+	nowMs := time.Now().UnixMilli()
+	for _, c := range selected {
+		if c.JoinedAtMs > 0 && nowMs >= c.JoinedAtMs {
+			obs.WaitSeconds.Observe(float64(nowMs-c.JoinedAtMs) / 1000)
+		}
+	}
+
 	w.markPartiesMatched(ctx, assignments)
 
-	persisted, err := w.matches.Get(ctx, matchID)
-	if err != nil {
-		w.log.Error("load match for event failed", "match_id", matchID, "err", err)
-	} else {
-		w.publishMatchFound(ctx, persisted)
+	if w.life != nil {
+		if err := w.life.Allocate(ctx, matchID); err != nil {
+			w.log.Error("allocate after commit", "match_id", matchID, "err", err)
+		}
 	}
 
 	w.log.Info("match created",
@@ -268,35 +305,14 @@ func (w *Worker) markPartiesMatched(ctx context.Context, assignments []Assignmen
 	}
 }
 
-func (w *Worker) publishMatchFound(ctx context.Context, m match.Match) {
-	if w.bus == nil {
-		return
-	}
-	teams := map[int][]notification.TeamPlayer{
-		1: {},
-		2: {},
-	}
-	ids := make([]string, 0, len(m.Players))
-	for _, p := range m.Players {
-		ids = append(ids, p.PlayerID.String())
-		teams[p.Team] = append(teams[p.Team], notification.TeamPlayer{
-			PlayerID:      p.PlayerID.String(),
-			Username:      p.Username,
-			RatingAtMatch: p.RatingAtMatch,
+func matchPlayersFromAssignments(assignments []Assignment) []match.Player {
+	out := make([]match.Player, 0, len(assignments))
+	for _, a := range assignments {
+		out = append(out, match.Player{
+			PlayerID:      a.PlayerID,
+			Team:          a.Team,
+			RatingAtMatch: a.Rating,
 		})
 	}
-	_ = w.bus.Publish(ctx, notification.Event{
-		Type:          notification.TypeMatchFound,
-		MatchID:       m.ID.String(),
-		GameMode:      m.GameMode,
-		Region:        m.Region,
-		PlayerIDs:     ids,
-		AvgLatencyMs:  m.AvgLatencyMs,
-		LatencySpread: m.LatencySpread,
-		QualityScore:  m.QualityScore,
-		Teams: []notification.Team{
-			{Team: 1, Players: teams[1]},
-			{Team: 2, Players: teams[2]},
-		},
-	})
+	return out
 }

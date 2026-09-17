@@ -1,8 +1,8 @@
-# Game Matchmaking Service (V6)
+# Game Matchmaking Service (V10)
 
 Docker-first 5v5 matchmaking backend. The host only needs **Docker Desktop** (or Docker Engine + Compose). Do not install Go, Node, Redis, or PostgreSQL locally.
 
-V6 adds **multiple matchmaking workers** with atomic `CLAIMED` leases (they expire if a worker crashes) and optional `Idempotency-Key` headers on JOIN/LEAVE. Events stay on Redis pub/sub. There is no Kafka, no Redis Streams, and no game-server simulator yet.
+V10 adds **Kubernetes manifests**, **k6 load tests**, and **GitHub Actions**. V9 added **Prometheus + Grafana + Jaeger** (`/metrics`, `/readyz`, traces). V8 is the outbox/stream path. V7 is the sim + lifecycle. Multiple workers, `CLAIMED` leases, and optional `Idempotency-Key` from V6 remain.
 
 ## Quick start
 
@@ -11,7 +11,7 @@ cp .env.example .env   # optional; compose has the same defaults
 docker compose up --build
 ```
 
-Wait until `api` is healthy, then the API is at `http://localhost:8080` and the lobby UI is at `http://localhost:3000`.
+Wait until `api` is healthy, then the API is at `http://localhost:8080` and the lobby UI is at `http://localhost:3000`. Grafana is at `http://localhost:3001` (admin/admin). Jaeger is at `http://localhost:16686`. Prometheus is at `http://localhost:9091`.
 
 ### Useful commands
 
@@ -22,15 +22,18 @@ docker compose up -d
 docker compose ps
 docker compose logs -f api
 docker compose logs -f worker
+docker compose logs -f allocator
 docker compose logs -f frontend
 docker compose exec redis redis-cli
 docker compose exec postgres psql -U matchmaking -d matchmaking
 docker compose run --rm migrations
+docker compose --profile load run --rm load-seed
+docker compose --profile load run --rm k6
 docker compose down
 docker compose down -v   # destroys the postgres volume; use carefully
 ```
 
-If you have `make`: `make up`, `make up-workers` (two workers), `make down`, `make logs-api`, `make test`.
+If you have `make`: `make up`, `make up-workers` (two workers), `make down`, `make logs-api`, `make logs-allocator`, `make test`, `make load`.
 
 ### Scale workers (V6)
 
@@ -62,8 +65,8 @@ Open [http://localhost:3000](http://localhost:3000). Then:
 1. Pick an agent on the roster. `QUEUED` / `CLAIMED` / `MATCHED` cards are locked; hover them to see why.
 2. Invite same-region idle agents into your party (max 5). They stay on your team when a match forms.
 3. Click **Find Match**. The client silently fills remaining seats in your region with similar rating and ping so a 5v5 can form. Cancel dequeues you, your party, and those fillers.
-4. Wait for the cinematic **MATCH FOUND** board (WebSocket `MATCH_FOUND`, with status poll as fallback). Quality score, team averages, and ping stats appear there.
-5. **Return to lobby** releases **you** to `IDLE` and opens the lobby so you can queue again. The other nine players stay `MATCHED` and locked on the roster. Use **Switch** in the lobby header to go back to agent select. To unlock everyone at once:
+4. Wait for **MATCH FOUND**, then a simulated server assignment (`SERVER_READY`). Click **Ready**. Fillers and party members the client queued auto-accept. Miss the deadline and the match cancels; everyone is requeued.
+5. After a short **IN GAME** window the sim completes, ratings move ±25, and you can **Return to lobby** (releases **you** to `IDLE`). The other nine stay occupied until they return or Redis is cleared. Use **Switch** in the lobby header to go back to agent select. To unlock everyone at once:
 
 ```bash
 docker compose restart redis
@@ -113,21 +116,32 @@ Full request/response examples: [docs/api.md](docs/api.md).
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/healthz` | Liveness |
+| `GET` | `/healthz` | Liveness (no Redis/Postgres check) |
+| `GET` | `/readyz` | Readiness: pings Redis + Postgres; 503 if either is down |
+| `GET` | `/metrics` | Prometheus metrics |
 | `POST` | `/matchmaking/join` | Body: `player_id`, `game_mode`, `region`. Optional header `Idempotency-Key`. Leader join queues the whole party |
 | `POST` | `/matchmaking/leave` | Body: `player_id`. Optional header `Idempotency-Key`. Leader leave dequeues the party |
 | `POST` | `/matchmaking/return` | Body: `player_id`. `MATCHED` → `IDLE` for this player only. `CLAIMED` conflicts |
-| `GET` | `/matchmaking/status?player_id=` | `IDLE`, `QUEUED`, `CLAIMED`, or `MATCHED` |
-| `GET` | `/ws/matchmaking?player_id=` | WebSocket: `QUEUE_JOINED`, `QUEUE_UPDATED`, `MATCH_FOUND` |
+| `GET` | `/matchmaking/status?player_id=` | Redis occupancy plus `match_status` / server when `match_id` is set |
+| `GET` | `/ws/matchmaking?player_id=` | WebSocket: `QUEUE_JOINED`, `QUEUE_UPDATED`, `MATCH_FOUND`, `SERVER_READY`, `MATCH_CANCELLED`, `REQUEUED`, `MATCH_COMPLETED` |
 | `GET` | `/players/{playerId}` | Seed player profile (includes `latency_ms`) |
-| `GET` | `/matches/{matchId}` | Two teams of 5, quality score, ping stats |
+| `GET` | `/matches/{matchId}` | Teams, quality, ping, server assignment, accept flags, rating changes |
+| `POST` | `/matches/{matchId}/accept` | Body: `player_id`. Only while match is `READY` |
+| `POST` | `/matches/{matchId}/cancel` | Body: `player_id`. Cancels the match and requeues all 10 |
+| `POST` | `/matches/{matchId}/complete` | Optional `{winner_team}`. Writes result + MMR |
 | `POST` | `/parties` | Body: `leader_id` |
 | `GET` | `/parties/{partyId}` | Party + members |
 | `POST` | `/parties/{partyId}/members` | Body: `player_id` |
 | `DELETE` | `/parties/{partyId}/members/{playerId}` | Query: `actor_id` |
 | `POST` | `/parties/{partyId}/disband` | Body: `leader_id` |
 
-State machine: `IDLE → QUEUED → CLAIMED → MATCHED`. Leave: `QUEUED → IDLE`. Leader leave dequeues the whole party. Join/leave/return all conflict while `CLAIMED` (not a lobby you can return from). `POST /matchmaking/return` sends a `MATCHED` player back to `IDLE`; the other players in that match stay `MATCHED` until they return or Redis is cleared.
+State machine: Redis occupancy `IDLE → QUEUED → CLAIMED → MATCHED` (join/leave 409 while `CLAIMED`/`MATCHED`). Postgres match status `MATCHED → SERVER_ALLOCATING → READY → IN_GAME → COMPLETED` (or `CANCELLED`). Leave: `QUEUED → IDLE`. `POST /matchmaking/return` releases **this player** from Redis `MATCHED` without cancelling the match. Allocation happens **after** Lua commit, not during `CLAIMED`.
+
+Match lifecycle events are written to a Postgres **outbox** in the same transaction as the match write, then relayed to Redis Stream `matchmaking:events`. API replicas `XREAD` the stream (not a consumer group). Queue join/update events `XADD` directly. There is no Kafka.
+
+**Allocation-fail demo:** `ALLOC_FAIL_RATE=1 docker compose up --build`. Matches cancel and the ten players return to `QUEUED`.
+
+**Accept-timeout demo:** form a match via curl (no Ready). After `ACCEPT_TIMEOUT_MS` (default 15s) the match is `CANCELLED` and players are requeued.
 
 Optional `Idempotency-Key` on JOIN and LEAVE (TTL ~10 minutes): the same key plus the same player/mode/region replays the stored JSON without a second queue mutation. The same key with a different player or operation returns 409. An empty header keeps the existing Lua `IDEMPOTENT` behavior for a repeat join of the same mode/region.
 
@@ -148,11 +162,21 @@ for i in $(seq -w 1 10); do
   echo
 done
 
-# Poll status — expect MATCHED and the same match_id
+# Poll status — Redis occupancy MATCHED, match_status READY after allocate
 curl -s "http://localhost:8080/matchmaking/status?player_id=00000000-0000-4000-8000-000000000001"
 
 # Copy match_id from the previous response
 curl -s http://localhost:8080/matches/<match_id>
+
+# Ready-check all 10 so the sim can start (skip this to demo accept timeout)
+for i in $(seq -w 1 10); do
+  curl -s -X POST http://localhost:8080/matches/<match_id>/accept \
+    -H "Content-Type: application/json" \
+    -d "{\"player_id\":\"00000000-0000-4000-8000-0000000000${i}\"}"
+  echo
+done
+# After MATCH_DURATION_MS (~8s): GET match → COMPLETED + rating_changes
+# Redis XRANGE matchmaking:events - + COUNT 20  → MATCH_FOUND then SERVER_READY
 
 # 11th player stays QUEUED
 curl -s -X POST http://localhost:8080/matchmaking/join \
@@ -190,23 +214,97 @@ curl.exe -s "http://localhost:8080/matchmaking/status?player_id=00000000-0000-40
 
 Restarting the API keeps `MATCHED` visible as long as Redis was not wiped. **Restarting Redis drops queues and hot player state by design.** Postgres match rows still survive. `docker compose down -v` also deletes the database.
 
-## Tests
+## Observability (V9)
+
+Compose starts Prometheus, Grafana, and Jaeger with the stack.
+
+| UI | URL | Login |
+|---|---|---|
+| Grafana | http://localhost:3001 | `admin` / `admin` (anonymous viewer also works) |
+| Jaeger | http://localhost:16686 | none |
+| Prometheus | http://localhost:9091 | none |
+
+The **Matchmaking** dashboard shows queue depth by region, matches/sec, claim/allocation failures, CLAIMED leases, wait time, HTTP p95, WebSocket count, and scrape `up`.
+
+**See a match form:** queue 10 NA players (lobby or curl). Queue depth drops and matches/sec ticks up. In Jaeger, search service `worker` for `matchmaking.processQueue` (claim → persist → commit → allocate).
+
+**Worker-down alert:** with two workers (`docker compose up --build --scale worker=2`), kill one:
+
+```bash
+docker compose ps
+docker kill <worker-container-id>
+```
+
+Grafana → Alerting should fire **Worker down** within about a minute (`up{job="worker"}` missing). Leased `CLAIMED` players return to `QUEUED` when the 5s lease expires.
+
+**Allocation-fail alert:** `ALLOC_FAIL_RATE=1 docker compose up --build` raises **Allocation failure rate**.
+
+`GET /healthz` stays liveness (Compose healthchecks). `GET /readyz` returns 503 if Redis or Postgres is down. Worker metrics live on `:9090` (not published to the host; Prometheus scrapes via Docker service discovery so `--scale worker=2` still works).
+
+## Kubernetes (V10)
+
+Compose remains the daily path. Manifests in `deploy/k8s` are kind-ready. Region-sharded workers: `worker-na` (`QUEUES=ranked_5v5:na`, 2 replicas) and `worker-eu` (`QUEUES=ranked_5v5:eu`). Lua still claims all 10 or none, so two NA workers cannot double-match the same players.
+
+```bash
+docker compose build
+kind create cluster --config deploy/k8s/kind.yaml
+kind load docker-image bematch-backend:local
+kind load docker-image bematch-frontend:local
+kind load docker-image bematch-migrations:local
+kubectl apply -k deploy/k8s
+kubectl -n matchmaking wait --for=condition=complete job/migrations --timeout=120s
+kubectl -n matchmaking rollout status deploy/api
+```
+
+Kind extra port maps: API `8080`, lobby `3000`, Grafana `3001`, Jaeger `16686`. Probes: liveness `/healthz`, readiness `/readyz`.
+
+## Load test (V10)
+
+Join requires a `players` row. The load profile seeds 1000 NA + 200 EU synthetic IDs (`load01`… not shown in the lobby roster) then runs k6 100 → 1000 VUs.
+
+```bash
+docker compose up --build -d
+make load
+```
+
+The simulated fleet is **20 servers**. Matches/sec will plateau when the allocator is saturated; that is the capacity number, not a k6 bug.
+
+Thresholds: p95 join HTTP < 500ms, error rate < 5%. Each VU joins, waits 2s, then leaves or returns so occupancy does not jam.
+
+## Failure injection
+
+| Action | What to watch |
+|---|---|
+| `docker kill` a worker | Grafana **Worker down**; CLAIMED players requeue after ~5s; Jaeger traces stop from that instance |
+| `ALLOC_FAIL_RATE=1` | Allocation failures, `MATCH_CANCELLED` / `REQUEUED`, Grafana allocation alert |
+| `docker compose pause redis` | `/readyz` 503, `matchmaking_ready{dep="redis"}=0` |
+| Close the lobby tab | WebSocket count drops |
+
+## Tests and CI
 
 ```bash
 docker compose --profile test run --rm test
 ```
 
+GitHub Actions (`.github/workflows/ci.yml`): `gofmt`, `go vet`, `go test`, image builds, migrate up → down 1 → up.
+
 ## Layout
 
-- `cmd/api` — REST + WebSocket server
-- `cmd/worker` — match loop
-- `internal/matchmaking` — join/leave/status, expanding MMR + ping windows, party packing, snake-draft teams
-- `internal/notification` — WebSocket hub + Redis pub/sub events
+- `cmd/api` — REST + WebSocket server; outbox relay + stream `XREAD`; `/metrics` + `/readyz`
+- `cmd/worker` — match loop + allocate/accept-timeout/complete ticks; metrics on `:9090`
+- `cmd/allocator` — simulated 20-server fleet (`POST /allocate`, `/release`)
+- `internal/obs` — Prometheus metrics, OpenTelemetry traces, readiness
+- `internal/matchmaking` — join/leave/status, expanding MMR + ping windows, party packing, snake-draft teams, match lifecycle
+- `internal/gameserver` — allocator HTTP client + handler
+- `internal/notification` — WebSocket hub + Redis Streams
 - `internal/party` — party domain
-- `internal/queue` — Redis queue, Lua join/leave/claim/commit/lease
-- `internal/repository` — Postgres
-- `migrations/` — schema + seed players
+- `internal/queue` — Redis queue, Lua join/leave/claim/commit/lease/requeue
+- `internal/repository` — Postgres (matches, servers, outbox)
+- `migrations/` — schema + seed players + 20 `gs-*` servers
+- `deploy/observability/` — Prometheus scrape, Grafana dashboard + alerts
+- `deploy/k8s/` — kind cluster + Kubernetes manifests
+- `load/` — k6 script + synthetic player seed
 - `web/` — React lobby (Vite); built in the frontend image
-- `docker/` — Dockerfiles (API, worker, migrations, frontend)
+- `docker/` — Dockerfiles (API, worker, allocator, migrations, frontend)
 
-Code changes: rebuild with `docker compose up --build api worker`. UI changes: `docker compose up --build frontend`.
+Code changes: rebuild with `docker compose up --build api worker allocator`. UI changes: `docker compose up --build frontend`.

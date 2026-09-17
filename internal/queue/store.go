@@ -245,6 +245,14 @@ func (s *Store) QueueSize(ctx context.Context, mode, region string) (int64, erro
 	return n, nil
 }
 
+func (s *Store) ClaimedCount(ctx context.Context) (int64, error) {
+	n, err := s.rdb.ZCard(ctx, claimsExpiringKey).Result()
+	if err != nil {
+		return 0, fmt.Errorf("claimed count: %w", err)
+	}
+	return n, nil
+}
+
 func (s *Store) Candidates(ctx context.Context, mode, region string, window int) ([]Candidate, error) {
 	if window <= 0 {
 		window = 30
@@ -382,6 +390,21 @@ func (s *Store) SweepExpired(ctx context.Context, now time.Time) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+func (s *Store) ClearPlayers(ctx context.Context, playerIDs []uuid.UUID) error {
+	if len(playerIDs) == 0 {
+		return nil
+	}
+	pipe := s.rdb.Pipeline()
+	for _, id := range playerIDs {
+		pipe.Del(ctx, stateKey(id), entryKey(id))
+	}
+	_, err := pipe.Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("clear players: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) Requeue(ctx context.Context, cands []Candidate) error {
